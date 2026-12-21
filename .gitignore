@@ -1,0 +1,11 @@
+*.iml
+.gradle/
+local.properties
+.sdk-ready
+*.keystore
+*.jks
+**/build/
+local.properties
+app/release/
+core/target/
+core/bindgen/target/
