@@ -1071,3 +1071,14 @@ menyerahkan laporan (lihat "Laporan yang tidak ada").
 - Branch plan/rebuild-2026-12-20 dibuat dari main (commit d4882f5) karena
   workflow hanya trigger di branch itu; commit pemicu ini yang menjalankan
   build APK pertama di Actions.
+
+## Build pertama gagal — compose-bom 2024.12.00 tidak ada (2026-12-21 19:23 WIB)
+- Run 50783673996 (commit f5f6eac) gagal di :app:checkDebugAarMetadata:
+  `Could not find androidx.compose:compose-bom:2024.12.00` (404 di Google
+  Maven + Maven Central) — versi itu memang tidak pernah dirilis; rilis
+  Desember 2024 adalah 2024.12.01 (POM 200, material3 1.3.1 = sama seperti
+  APK asli). Bukan error kompilasi Kotlin.
+- Perbaikan: app/build.gradle.kts compose-bom 2024.12.00 -> 2024.12.01.
+  Versi dependensi lain dicek sekilas dan terlihat wajar (media3 1.5.0,
+  room 2.6.1, navigation 2.8.4, coil3 3.0.4, okhttp 4.12.1, jna 5.16.0);
+  build berikutnya yang membuktikan.

@@ -81,7 +81,10 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
 
     // Compose (dipakai Task 5; dideklarasi di sini agar MainActivity stub bisa compile)
-    implementation(platform("androidx.compose:compose-bom:2024.12.00"))
+    // 2024.12.00 TIDAK ADA di Google Maven (404) — rilis Desember 2024 adalah
+    // 2024.12.01 (material3 1.3.1, sama seperti APK asli). Build pertama gagal
+    // di checkDebugAarMetadata karena versi ini (run 50783673996, 17:49 WIB).
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.compose.ui:ui")
     // ui-tooling-preview: 0 pemakaian di main+test (tidak ada @Preview /
     // import androidx.compose.ui.tooling.preview — audit DEPS-AUDIT.md §2).
