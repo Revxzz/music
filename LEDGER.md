@@ -1059,3 +1059,15 @@ menyerahkan laporan (lihat "Laporan yang tidak ada").
   normal, loopback Java pasti jalan) atau di PC Windows Malik. Butuh token
   SSH Boxd lagi untuk menyiapkan build di VPS (JDK 17 + Gradle 8.9 +
   Android SDK 35 + NDK + repo).
+
+## GitHub upload (2026-12-21 17:43 WIB)
+- Repo: Revxzz/music (publik, dibuat Malik 16:59 WIB). Seluruh 250 file naik:
+  236 file teks via konektor Muse (8 commit, batch R1–R5 + diagnosa),
+  14 file (.github/workflows/android.yml + 13 biner: 2 .so, gradle-wrapper.jar,
+  10 ikon launcher) via upload web di browser Malik.
+- Temuan: aplikasi GitHub Muse TIDAK BOLEH menulis file workflow
+  (.github/workflows/*) — push besar selalu 403 di create tree; push kecil
+  tanpa workflow lolos. File workflow + biner harus lewat web.
+- Branch plan/rebuild-2026-12-20 dibuat dari main (commit d4882f5) karena
+  workflow hanya trigger di branch itu; commit pemicu ini yang menjalankan
+  build APK pertama di Actions.
