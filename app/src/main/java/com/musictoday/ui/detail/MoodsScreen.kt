@@ -134,7 +134,6 @@ private fun MoodsContent(
             }
         }
     }
-}
 
 @Composable
 private fun MoodCard(

@@ -1082,3 +1082,13 @@ menyerahkan laporan (lihat "Laporan yang tidak ada").
   Versi dependensi lain dicek sekilas dan terlihat wajar (media3 1.5.0,
   room 2.6.1, navigation 2.8.4, coil3 3.0.4, okhttp 4.12.1, jna 5.16.0);
   build berikutnya yang membuktikan.
+
+## Build #4 gagal — kurung kurawal ekstra di MoodsScreen.kt (2026-12-21 19:45 WIB)
+- Run 50800327859 (commit 72ed41a) gagal di :app:kspDebugKotlin, SATU error
+  kompilasi: MoodsScreen.kt:137:1 "Expecting a top level declaration".
+  Penelusuran kurung: 29 buka vs 30 tutup — satu `}` ekstra di baris 137,
+  setelah penutup MoodsContent. Dihapus; sekarang 29/29, depth akhir 0.
+  (Blok error/sections memang berada di dalam `selectedMood?.let` — dibiarkan
+  apa adanya, bukan bagian dari perbaikan ini.)
+- MoodsScreen tetap tanpa route (temuan lama UX-05) — file tetap dikompilasi
+  meski belum dipakai; bukan penyebab gagal.
