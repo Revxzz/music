@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- RECEIVE_BOOT_COMPLETED DIHAPUS (perbaikan #12): tidak ada
+         BootReceiver di kode — permission tak terpakai. -->
+
+    <application
+        android:name=".MusicTodayApp"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.MusicToday"
+        android:usesCleartextTraffic="false">
+
+        <!-- FR3-04: nonaktifkan auto-init WorkManager. WorkManager 2.10.0
+             auto-init lewat androidx.startup.InitializationProvider SEBELUM
+             Application.onCreate(), padahal workManagerConfiguration di
+             MusicTodayApp membaca downloadUrlProvider yang baru diisi di
+             onCreate() -> UninitializedPropertyAccessException saat
+             peluncuran pertama. Dengan auto-init dimatikan, WorkManager
+             diinisialisasi malas (lazy) saat WorkManager.getInstance()
+             pertama kali dipanggil — dari DownloadWorker.enqueue, jauh
+             setelah onCreate() — memakai Configuration.Provider aplikasi. -->
+        <provider
+            android:name="androidx.startup.InitializationProvider"
+            android:authorities="${applicationId}.androidx-startup"
+            tools:node="remove" />
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:theme="@style/Theme.MusicToday">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".player.PlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+    </application>
+
+</manifest>
