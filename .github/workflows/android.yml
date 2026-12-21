@@ -5,6 +5,12 @@ name: Build APK (debug)
 # (lihat LEDGER.md, diagnosis 2026-12-21 03:15 WIB).
 # Workflow ini: tes unit (tidak menggagalkan APK) -> assembleDebug -> APK
 # di-upload sebagai artifact. Split per ABI sudah aktif (2 APK: arm64 + armv7).
+#
+# Perbaikan 2026-12-21 17:45 WIB: android-actions/setup-android@v3 DIHAPUS —
+# action itu menjalankan `sdkmanager tools` dan gagal karena paket `tools`
+# sudah tidak ada lagi di repo Google ("Failed to find package 'tools'").
+# Runner ubuntu-latest sudah punya Android SDK + cmdline-tools terpasang,
+# jadi langsung pakai sdkmanager bawaan runner.
 
 on:
   push:
@@ -23,11 +29,12 @@ jobs:
           java-version: "17"
           distribution: "temurin"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install SDK packages
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMGR" ] || SDKMGR=sdkmanager
+          yes | "$SDKMGR" --licenses > /dev/null || true
+          "$SDKMGR" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
