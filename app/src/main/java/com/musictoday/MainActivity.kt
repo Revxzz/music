@@ -3,6 +3,7 @@ package com.musictoday
 import android.content.ComponentName
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -126,8 +127,20 @@ class MainActivity : ComponentActivity() {
                 val app = context.applicationContext as MusicTodayApp
                 val repository = app.musicRepository
                 // SATU mesin playback bersama (milik PlaybackService).
+                // Cold start GILA (COLDSTART-RAM.md §8, butir 2): stempel
+                // waktu `getEngine()` — `ExoPlayer.Builder.build()` di
+                // komposisi pertama. Ini Log.d SEMENTARA untuk batch ukur
+                // (§5.4): pisahkan porsi engine vs `PlaybackService.onCreate`
+                // sebelum ada yang mengubah NavGraph. Hapus sebelum rilis.
                 val playerRepository = remember {
-                    PlaybackService.getEngine(context).repository
+                    val engineStartMs = SystemClock.elapsedRealtime()
+                    PlaybackService.getEngine(context).repository.also {
+                        Log.d(
+                            "ColdStart",
+                            "getEngine komposisi pertama: " +
+                                "${SystemClock.elapsedRealtime() - engineStartMs} ms",
+                        )
+                    }
                 }
                 val nowPlaying = remember { NowPlayingState() }
                 // Fix Pass 3 item 3: sinyal STATE_ENDED dari ExoPlayer untuk

@@ -2,6 +2,7 @@ package com.musictoday
 
 import android.app.Application
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import androidx.work.Configuration
 import com.musictoday.data.MusicRepository
@@ -84,7 +85,18 @@ class MusicTodayApp : Application(), Configuration.Provider {
         // core ke background butuh kontrak "core belum siap" di
         // NavGraph/ViewModel — di luar cakupan worker ini; lihat
         // COLDSTART-RAM.md §3 (kerja blocking tersisa).
+        // Cold start GILA (COLDSTART-RAM.md §8, butir 1): stempel waktu
+        // `createSharedCore()` — JNA memuat `.so` + `YtapiClient::new()`
+        // + `FileCache::new()` di main thread (lihat komentar di atas).
+        // Ini Log.d SEMENTARA untuk batch ukur (§5.4): bila angkanya
+        // < 100 ms di HP 2 GB, async-init core TIDAK dikerjakan
+        // (kompleksitas tidak sebanding). Hapus sebelum rilis.
+        val coreInitStartMs = SystemClock.elapsedRealtime()
         sharedCore = coreFactory?.invoke(this) ?: createSharedCore()
+        Log.d(
+            "ColdStart",
+            "createSharedCore: ${SystemClock.elapsedRealtime() - coreInitStartMs} ms",
+        )
         musicRepository = RustMusicRepository(sharedCore)
         audioSource = RustAudioSource(sharedCore)
         downloadUrlProvider = RustDownloadUrlProvider(sharedCore)

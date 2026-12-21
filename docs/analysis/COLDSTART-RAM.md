@@ -16,6 +16,10 @@
   `docs/analysis/PERF-RAM-PLAN.md` (P5). Dokumen ini melaksanakan sebagian P0/P2
   dari rencana P4 dan mencatat sisanya sebagai kerja tersisa — bukan menggantikan
   kedua dokumen itu.
+- **Pass "optimasi gila" 2026-12-22 (§8):** dokumen ini diperbarui di tempat
+  (bukan file `COLDSTART-RAM-GILA.md` baru) supaya tidak ada dua dokumen
+  dengan isi yang sama. §8 menilai ulang tiap item tertunda §3: mana yang
+  aman dikerjakan sekarang, mana yang ditunda dan kenapa.
 
 ---
 
@@ -253,5 +257,218 @@ untuk memverifikasi pass ini:
       `WorkManager.getInstance()`/`MusicDatabase.getInstance()` di jalur start;
       Coil hanya `AsyncImage` default (8 call-site, tanpa `ImageLoader` kustom).
 - [x] `git diff` setelah edit diperiksa: hanya perubahan §2.1/§2.2 + komentar.
+- [ ] Kompilasi Kotlin — **TIDAK DAPAT DILAKUKAN** (Gradle dilarang/rusak di VM ini).
+- [ ] Pengukuran cold start / RAM — **TIDAK DAPAT DILAKUKAN** (tidak ada perangkat/emulator).
+
+---
+
+## 8. Pass "optimasi gila" — penilaian ulang tiap item tertunda (2026-12-22)
+
+- **Tanggal:** 2026-12-22 WIB
+- **Agen:** worker COLDSTART-RAM, tim "optimasi gila"
+- **Repo:** `~/workspace/musictoday-rebuild`, branch `plan/rebuild-2026-12-20`,
+  HEAD `e96cdd5`, tree bersih untuk file milik worker ini (saat kerja ini
+  dimulai, `app/build.gradle.kts` sudah diubah worker R8/JNA/DEX dan ada
+  direktori untracked `target-strip/` — keduanya BUKAN milik worker ini dan
+  tidak disentuh).
+- **Prinsip pass ini:** implementasikan HANYA yang aman + beralasan kuat.
+  Yang berisiko didokumentasikan kenapa ditunda — tidak dipaksakan.
+  Tidak ada perubahan perilaku pemutaran, antrean, atau fallback (ytapi
+  tetap jalur utama, base URL `https://yt.apime.cyou`). Hilt, TLS pinning
+  S-01, keystore, dan API tidak disentuh. `app/build.gradle.kts` tidak
+  disentuh. Perbaikan NavGraph `val onBack: () -> Unit` (commit `2d4b447`)
+  tidak dirusak — NavGraph tidak diubah sama sekali di pass ini.
+- **Dokumen ini diperbarui di tempat** (bukan file `COLDSTART-RAM-GILA.md`
+  baru) — satu dokumen hidup, tidak ada duplikasi isi.
+
+### 8.1 Tabel keputusan per item §3
+
+| # | Item tertunda §3 | Keputusan pass ini | Ringkasnya |
+|---|---|---|---|
+| 1 | `newWithCache()` sinkron di main thread | **DITUNDA** (init async) — **DIKERJAKAN** stempel waktu | Kontrak "core belum siap" belum ada; stempel ukur dulu, putuskan dari angka |
+| 2 | `getEngine()` (ExoPlayer build) di komposisi pertama | **DITUNDA** (lazy/NavGraph) — **DIKERJAKAN** stempel waktu | Menyentuh 3 call-site + tanda tangan NavGraph; tap→putar bisa melambat; ukur dulu |
+| 3 | TTFD = request paling lambat `home()` + `explore()` + `charts()` | **DITUNDA** | Perubahan perilaku UI + file `HomeViewModel` bukan milik worker ini; perlu persetujuan UX/koordinator |
+| 4 | SplashScreen + `reportFullyDrawn()` | **`reportFullyDrawn()` DIKERJAKAN**; `installSplashScreen()` **DITUNDA** | Sinyal ukur aman dan aditif; SplashScreen butuh dep baru di `build.gradle.kts` (milik worker lain) + tampilan tak bisa diverifikasi tanpa perangkat |
+| 5 | Coil cap / LoadControl / `.so` strip / R8 | **DITUNDA** | Tuning tanpa angka = tebakan; LoadControl + build file milik worker lain |
+| 6 | `.so` dua ABI di APK | **DITUNDA** | Keputusan produk + build file, bukan milik worker ini |
+
+### 8.2 Yang dikerjakan
+
+#### 8.2.1 `reportFullyDrawn()` saat Home pertama tampil — `HomeScreen.kt`
+
+- `LaunchedEffect(uiState)` di `HomeScreen`: saat `uiState` pertama kali
+  keluar dari `Loading` (jadi `Success` / `Empty` / `Error` — konten
+  pertama yang dilihat pengguna), panggil
+  `(context as? Activity)?.reportFullyDrawn()`, sekali saja per proses
+  (guard `remember { mutableStateOf(false) }`).
+- **Kenapa aman:** `reportFullyDrawn()` adalah API framework murni sinyal
+  pengukuran — tidak mengubah tampilan, navigasi, atau perilaku apa pun.
+  Tidak ada dependensi baru, tidak ada perubahan tema/manifest, tidak ada
+  perubahan NavGraph. `HomeScreen` tidak diubah selain efek ini + import.
+- **Kenapa `Success`/`Empty`/`Error` semua dihitung:** ketiganya adalah
+  konten pertama yang dilihat pengguna; TTFD dalam kasus error adalah
+  waktu-sampai-UI-error, dan itu ukuran yang jujur.
+- **Batasnya:** bila Home tidak pernah keluar dari `Loading` (jaringan
+  menggantung) atau pengguna pergi dari Home sebelum load selesai, sinyal
+  tidak dikirim — pengukuran TTID tetap tersedia lewat `Displayed` frame
+  pertama, jadi tidak ada yang hilang.
+- **Gunanya:** logcat mencatat `Fully drawn ... in ...ms` — sinyal resmi
+  untuk batch ukur §5.3 (sebelumnya §3.4 mencatat sinyal ini belum ada).
+
+#### 8.2.2 Stempel waktu `Log.d("ColdStart", ...)` — `MusicTodayApp.kt` + `MainActivity.kt`
+
+- `MusicTodayApp.onCreate`: `SystemClock.elapsedRealtime()` di sekitar
+  `createSharedCore()` (JNA `.so` load + reqwest + FileCache).
+- `MainActivity` komposisi pertama: stempel di sekitar
+  `PlaybackService.getEngine(context)` di dalam `remember { }`.
+- **Kenapa aman:** murni logging, nol perubahan perilaku, nol alokasi
+  berat, nol thread baru. Komentar di kode menandainya SEMENTARA.
+- **Kenapa dikerjakan (bukan sekadar "nice to have"):** §5.4 sudah
+  merencanakan stempel ini sebagai prasyarat keputusan butir 1 dan 2 —
+  tanpa angka, async-init dan lazy-engine adalah tebakan. Stempel ini
+  yang membuat batch ukur §5.3 bisa memisahkan porsi core vs engine.
+- **Yang harus dilakukan nanti:** hapus kedua `Log.d` ini sebelum rilis
+  (ditandai "Hapus sebelum rilis" di komentar kode).
+
+### 8.3 Yang ditunda + kenapa (detail)
+
+#### Butir 1 — init core async: DITUNDA
+
+- Alasan §3.1 tetap berlaku penuh: `musicRepository`/`audioSource`
+  adalah `lateinit` yang dibaca **sinkron** oleh MainActivity/NavGraph di
+  komposisi pertama; init latar tanpa kontrak "core belum siap" akan
+  crash, dan fallback `RustAudioSource()` di `getEngine` bisa membuat
+  instance `MusicToday` **kedua** bila `audioSource` belum siap —
+  melanggar invarian satu-core F1/F4.
+- Alasan tambahan yang ditemukan di pass ini: `MusicToday.newWithCache`
+  adalah **satu** panggilan UniFFI — load `.so`, `YtapiClient::new()`,
+  dan `FileCache::new()` tidak bisa dipecah dari sisi Kotlin tanpa
+  mengubah Rust core (wilayah worker lain). Opsi murah `by lazy` tetap
+  ditolak: hanya memindahkan blokir yang sama ke komposisi pertama.
+- **Kriteria lanjut (dari §5.4, ditegaskan di sini):** kerjakan async-init
+  HANYA bila stempel §8.2.2 menunjukkan `createSharedCore` ≥ 100 ms di HP
+  2 GB. Bila < 100 ms, kompleksitas tidak sebanding — tutup item ini.
+
+#### Butir 2 — engine lazy / NavGraph `() -> PlayerRepository`: DITUNDA
+
+- Lebih besar dari yang tampak di §3.2: `playerRepository` tidak hanya
+  dipakai NavGraph (rute player) — MainActivity sendiri memakainya di
+  **tiga** tempat: `controllerListener` (`playerRepository.currentSongId`
+  saat `STATE_ENDED`), fallback MiniPlayer (`pause()`/`play()`), dan
+  parameter NavGraph. Supplier lazy harus di-threading ke ketiganya,
+  bukan satu tanda tangan.
+- `ExoPlayer.Builder.build()` harus dipanggil di thread yang punya
+  Looper (praktisnya main thread); memindahkannya ke thread background
+  butuh `HandlerThread` khusus + verifikasi — bukan pemindahan sebaris.
+- Risiko UX nyata: tap lagu pertama → putar bisa **lebih lambat** karena
+  engine dibangun saat itu juga. Tanpa angka baseline tap→putar (§5.3
+  butir 2), perubahan ini tidak bisa dinilai — stempel §8.2.2 adalah
+  langkah pertama, bukan pengganti ukur tap→putar.
+- Tugas ini juga melarang perubahan struktur navigasi besar-besaran dan
+  perbaikan `onBack` NavGraph baru saja mendarat — mengubah tanda tangan
+  `MusicTodayNavGraph` sekarang menambah risiko regresi CI tanpa bukti
+  angka yang membenarkannya.
+
+#### Butir 3 — Home progresif (emit `Success` setelah `home()` saja): DITUNDA
+
+- Ini perubahan **perilaku UI** (section muncul bertahap, bukan
+  sekaligus) + menyentuh `HomeViewModel.kt` — file di luar cakupan
+  worker ini. Perlu persetujuan UX/koordinator, bukan keputusan worker
+  optimasi. Dicatat tetap sebagai P0-4 rencana P4.
+
+#### Butir 4 (bagian SplashScreen) — `installSplashScreen()`: DITUNDA
+
+- Butuh dependensi `androidx.core:core-splashscreen` yang **belum ada**
+  (grep: tidak ada di `app/build.gradle.kts`) — menambahkannya berarti
+  mengedit build file milik worker R8/JNA/DEX, yang dilarang tugas ini
+  kecuali benar-benar perlu.
+- Manfaatnya terbatas tanpa perangkat: di Android 12+ sistem sudah
+  menampilkan splash otomatis dari tema launcher, jadi
+  `installSplashScreen()` terutama memberi kontrol dismissal +
+  back-compat — bukan percepatan. Dan tanpa perangkat, tampilan splash
+  (ikon/latar) **tidak bisa diverifikasi**; splash yang salah akan
+  langsung terlihat pengguna di setiap cold start.
+- Yang dikerjakan sebagai gantinya (§8.2.1) memberi sinyal ukur yang
+  sama pentingnya tanpa risiko itu. Resep lengkap untuk yang
+  mengerjakan nanti ada di §8.4.
+
+#### Butir 5 — Coil cap / LoadControl / `.so` strip / R8: DITUNDA
+
+- Tuning tanpa angka adalah tebakan (alasan §2.3 tetap berlaku):
+  belum ada `dumpsys meminfo` baseline, jadi batas memory cache Coil
+  atau `LoadControl` kustom tidak bisa dipilih berbasis bukti.
+- Pembagian kerja: `LoadControl` ada di `PlaybackService.kt` (milik
+  worker PlaybackService); `.so` strip + R8 ada di `app/build.gradle.kts`
+  / `core/Cargo.toml` (milik worker lain di gelombang yang sama).
+- Tidak ada satu pun dari butir ini yang memindahkan kerja blocking
+  dari main thread — semuanya tuning RAM/ukuran, bukan cold start.
+
+#### Butir 6 — `.so` dua ABI: DITUNDA
+
+- Keputusan produk (single-ABI vs split ABI) + file build — bukan milik
+  worker ini. Dampak ke cold start (page-in + relokasi) hanya bisa
+  dibuktikan setelah APK ada.
+
+### 8.4 Resep yang ditinggalkan untuk kerja tersisa (bukan dikerjakan di sini)
+
+- **`installSplashScreen()`:** tambah
+  `implementation("androidx.core:core-splashscreen:1.0.1")` di
+  `app/build.gradle.kts` (milik worker R8 — koordinasikan), panggil
+  `installSplashScreen()` di `MainActivity.onCreate` sebelum
+  `setContent`, opsional tema splash di `themes.xml`. Catatan: tema saat
+  ini `android:Theme.Material.Light.NoActionBar` (platform, bukan
+  Material3) — periksa tampilan splash di perangkat sebelum rilis.
+- **Async-init core:** core di-init di thread IO + repository diekspos
+  sebagai `StateFlow`/Deferred + NavGraph/ViewModel menunggu kesiapan;
+  hapus/ubah fallback `RustAudioSource()` kedua di `getEngine` supaya
+  tidak melanggar F1/F4. Kerjakan hanya bila stempel §8.2.2 ≥ 100 ms
+  di HP 2 GB.
+- **Lazy engine:** ubah `MusicTodayNavGraph` menerima
+  `() -> PlayerRepository` (atau nullable + guard rute player);
+  MainActivity: `controllerListener` + fallback MiniPlayer memakai
+  supplier yang sama; ukur tap→putar sebelum/sesudah.
+- **Home progresif:** emit `Success` setelah `home()` saja;
+  `explore`/`charts` menyusul sebagai update state — butuh persetujuan
+  UX (P0-4 rencana P4).
+- **Coil cap:** `SingletonImageLoader.Factory` di `MusicTodayApp`
+  dengan batas memory cache — hanya setelah baseline `dumpsys meminfo`.
+
+### 8.5 Apa yang masih butuh perangkat (jujur)
+
+- **Semua angka masih BELUM TERUKUR:** cold start, TTID, TTFD, RAM
+  — tidak ada perangkat/emulator di VM ini, dan Gradle lokal rusak.
+  Tidak ada angka di §8 ini yang boleh dikutip sebagai hasil ukur.
+- Yang disiapkan pass ini justru **alat ukurnya**: stempel
+  `Log.d("ColdStart", ...)` (§8.2.2) + `reportFullyDrawn()` (§8.2.1)
+  — batch ukur §5.3 sekarang bisa membaca `TotalTime`/`Displayed`,
+  `Fully drawn ... in ...ms`, dan porsi core vs engine dari satu
+  logcat yang sama.
+- **Kompilasi Kotlin BELUM TERVERIFIKASI** (Gradle dilarang/rusak di VM
+  ini; CI adalah ground truth). Perubahan pass ini kecil (3 file,
+  ~50 baris tambahan, tanpa API baru kecuali `Activity.reportFullyDrawn`
+  framework + `SystemClock`), tapi tetap menunggu CI.
+
+### 8.6 File yang diubah pass "optimasi gila" ini
+
+| File | Perubahan |
+|---|---|
+| `app/src/main/java/com/musictoday/ui/home/HomeScreen.kt` | §8.2.1 `reportFullyDrawn()` sekali saat Home pertama keluar dari Loading + import |
+| `app/src/main/java/com/musictoday/MusicTodayApp.kt` | §8.2.2 stempel waktu `createSharedCore()` (Log.d sementara) + import `SystemClock` |
+| `app/src/main/java/com/musictoday/MainActivity.kt` | §8.2.2 stempel waktu `getEngine()` di komposisi pertama (Log.d sementara) + import `SystemClock` |
+| `docs/analysis/COLDSTART-RAM.md` | File ini (§8; diperbarui di tempat, bukan dokumen kedua) |
+| Tidak disentuh | `NavGraph.kt` (perbaikan `onBack` utuh), `PlaybackService.kt`, `HomeViewModel.kt`, `app/build.gradle.kts`, `LEDGER.md`, `themes.xml`, `AndroidManifest.xml`, `core/` |
+
+### 8.7 Verifikasi yang dilakukan worker ini (tanpa Gradle, tanpa perangkat)
+
+- [x] Baca ulang `MusicTodayApp.kt`, `MainActivity.kt`, `HomeScreen.kt`,
+      `NavGraph.kt`, `PlaybackService.kt` (`getEngine`), `themes.xml`,
+      `AndroidManifest.xml` dari disk sebelum mengedit; grep memastikan
+      tidak ada `reportFullyDrawn`/`installSplashScreen`/`core-splashscreen`
+      sebelumnya.
+- [x] `git status` sebelum edit: file milik worker ini bersih di HEAD
+      `e96cdd5` (`app/build.gradle.kts` + `target-strip/` milik worker
+      lain — tidak disentuh).
+- [x] `git diff` setelah edit diperiksa: hanya §8.2.1 + §8.2.2 + komentar
+      di 3 file Kotlin + §8 dokumen ini.
 - [ ] Kompilasi Kotlin — **TIDAK DAPAT DILAKUKAN** (Gradle dilarang/rusak di VM ini).
 - [ ] Pengukuran cold start / RAM — **TIDAK DAPAT DILAKUKAN** (tidak ada perangkat/emulator).

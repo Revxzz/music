@@ -1,5 +1,7 @@
 package com.musictoday.ui.home
 
+import android.app.Activity
+import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,12 +22,17 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
@@ -53,6 +60,32 @@ fun HomeScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val isFallbackActive by viewModel.isFallbackActive.collectAsState()
+
+    // Cold start GILA (COLDSTART-RAM.md §8, butir 4): sinyal "fully
+    // drawn" resmi untuk pengukuran TTFD. Saat Home pertama kali keluar
+    // dari Loading (Success / Empty / Error — konten pertama yang
+    // dilihat pengguna), beri tahu sistem bahwa aplikasi sudah tergambar
+    // penuh; logcat mencatat `Fully drawn ... in ...ms` untuk batch
+    // ukur (§5.3). Hanya sekali per proses (guard `reported`): refresh
+    // atau retry sesudahnya bukan cold start. Bila Home tidak pernah
+    // keluar dari Loading (jaringan menggantung), sinyal tidak dikirim
+    // — sistem tetap mencatat `Displayed` dari frame pertama, jadi
+    // pengukuran TTID tidak hilang. Tidak ada perilaku yang berubah:
+    // `reportFullyDrawn()` murni sinyal pengukuran, tanpa SplashScreen
+    // library (lihat §8 butir 4 kenapa `installSplashScreen()` ditunda).
+    val context = LocalContext.current
+    var fullyDrawnReported by remember { mutableStateOf(false) }
+    LaunchedEffect(uiState) {
+        if (!fullyDrawnReported && uiState !is HomeUiState.Loading) {
+            fullyDrawnReported = true
+            (context as? Activity)?.reportFullyDrawn()
+            Log.d(
+                "ColdStart",
+                "reportFullyDrawn: Home pertama tampil " +
+                    "(${uiState::class.simpleName})",
+            )
+        }
+    }
 
     // Banner mode cadangan (Task 8) di atas konten, di semua state —
     // flag fallback di Rust bersifat sticky, jadi banner tetap tampil

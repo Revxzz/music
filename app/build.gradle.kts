@@ -19,6 +19,22 @@ android {
     }
 
     buildTypes {
+        // R8 di DEBUG (tim "optimasi gila", 2026-12-22): minify + shrinkResources
+        // aktif supaya efek R8 terukur lewat CI run berikutnya (:app:assembleDebug)
+        // TANPA keystore — tidak ada signing/release yang disentuh di sini.
+        // Keputusan keystore K1-K6 milik Malik, masih terbuka; blok release
+        // di bawah tetap isMinifyEnabled = false sampai keputusan itu ada.
+        // Catatan: Gradle lokal rusak (socket Java->Java loopback), jadi
+        // validasi kompilasi R8 HANYA lewat GitHub Actions; lihat
+        // docs/analysis/R8-VALIDATION.md §1 + §5 (risiko unit test debug).
+        debug {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
@@ -65,6 +81,24 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            // JNA-TRIM (docs/analysis/JNA-TRIM.md): JNA 5.16.0 membawa
+            // libjnidispatch untuk 28 platform di dalam jar-nya; 7 file
+            // non-.so (AIX/macOS/Windows) ikut masuk ke APK padahal tidak
+            // pernah dipakai di Android (JNA di Android hanya mencari
+            // android-<abi>, yang bahkan tidak ada di jar ini). File .so
+            // JNA (linux-*, sunos-*, dsb.) sudah dibuang AGP sendiri.
+            // Dibuang di sini (resources, BUKAN jniLibs — file-file ini
+            // adalah Java resource di bawah com/sun/jna/, bukan native
+            // lib di lib/<abi>/). Binding UniFFI tidak disentuh: tidak
+            // ada file android-* yang dibuang, dan tidak ada
+            // libjnidispatch.so Android di APK yang dipertahankan/dibuang.
+            excludes += "com/sun/jna/aix-ppc/libjnidispatch.a"
+            excludes += "com/sun/jna/aix-ppc64/libjnidispatch.a"
+            excludes += "com/sun/jna/darwin-aarch64/libjnidispatch.jnilib"
+            excludes += "com/sun/jna/darwin-x86-64/libjnidispatch.jnilib"
+            excludes += "com/sun/jna/win32-aarch64/jnidispatch.dll"
+            excludes += "com/sun/jna/win32-x86-64/jnidispatch.dll"
+            excludes += "com/sun/jna/win32-x86/jnidispatch.dll"
         }
     }
 }

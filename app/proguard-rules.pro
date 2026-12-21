@@ -1,52 +1,49 @@
+# MusicToday — R8/ProGuard rules (DIVALIDASI vs kode, 2026-12-21/22, worker R8)
 # =====================================================================
-# MusicToday — R8/ProGuard rules (DRAF, 2026-12-21, worker R8 pass optimasi)
-# =====================================================================
-# PERINGATAN — BACA SEBELUM MENGAKTIFKAN:
-# 1. File ini adalah DRAF yang BELUM PERNAH DIUJI. Gradle rusak di VM ini
-#    (socket Java->Java loopback rusak; daemon tidak bisa dipakai), jadi
-#    TIDAK ADA SATU PUN build release dengan R8 yang pernah dijalankan
-#    di repo ini. Aturan di bawah ini BELUM PERNAH divalidasi oleh log CI.
-# 2. Keep rule yang salah = runtime rusak. Risiko paling fatal di proyek
-#    ini: UniFFI/JNA (crash di start), Room (data library rusak), dan
-#    WorkManager (unduhan hilang DIAM-DIAM, termasuk setelah update /
-#    restart HP — lihat docs/analysis/PERF-R8-CONFIG.md §4, R1-R10).
-# 3. JANGAN aktifkan R8 hanya dengan mengganti file ini. Aktivasi adalah
-#    keputusan build/QA dan wajib mengikuti urutan:
-#      a. Gradle pulih -> build release PERTAMA TANPA R8 (baseline),
-#         ukur dex + jalankan smoke test docs/analysis/PERF-R8-CONFIG.md §8.
-#      b. Branch terpisah: isMinifyEnabled = true + isShrinkResources = true
-#         di app/build.gradle.kts (blok release), file ini sudah dirujuk
-#         di sana (proguard-android-optimize.txt + proguard-rules.pro).
-#      c. Build release R8 -> baca log CI + mapping.txt / usage.txt /
-#         seeds.txt / configuration.txt di app/build/outputs/mapping/release/.
-#         Audit usage.txt: TIDAK BOLEH ada class com.musictoday.** atau
-#         uniffi.musictoday_core.** yang terbuang.
-#      d. Jalankan SELURUH smoke test §8.2 (A-F) pada APK R8, termasuk uji
-#         restart HP + update dari baseline (R10). Satu item kritis gagal
-#         -> R8 tidak naik rilis.
-#      e. Simpan mapping.txt bersama APK (tanpa itu crash release tidak
-#         bisa di-deobfuscate).
-# 4. Rekomendasi P2 (PERF-R8-CONFIG.md §7): R8 DITUNDA untuk v1.0.0,
-#    diaktifkan di rilis berikutnya setelah baseline terukur. Jangan
-#    aktifkan untuk v1.0.0 tanpa keputusan eksplisit koordinator/Malik.
-# 5. R8 TIDAK BISA memenuhi target APK <= 5 MB sendirian: R8 hanya
-#    mengecilkan dex + resource, TIDAK menyentuh .so native (komponen
-#    terbesar). Target 5 MB dipenuhi lewat strip .so + split per ABI
-#    (keputusan N6 Malik 2026-12-21) — lihat docs/analysis/R8-STRIP-MEASURE.md.
-# 6. Berlaku untuk: AGP 8.7.3 / R8 full mode, compileSdk 35, minSdk 24.
-#    Dipakai bersama proguard-android-optimize.txt (sudah dirujuk di
-#    app/build.gradle.kts) + consumer rules dari AAR (Room, WorkManager,
-#    Media3, OkHttp, Coil, JNA, Compose).
-#    Prinsip: -keep hanya untuk yang diakses lewat JNI/refleksi/framework.
-#    Jangan tambah -keep class ** { *; } global — itu membatalkan R8.
-#    TIDAK ADA -dontwarn global / -ignorewarnings di file ini: error R8
-#    harus terlihat dan diperbaiki, bukan disembunyikan.
-# 7. Bila binding UniFFI di-regenerate (versi `uniffi` berubah), periksa
-#    ulang §5.1: nama package, interface UniffiLib, dan daftar
-#    Structure/Callback bisa berubah.
-#    Bila dependensi baru ditambah (khususnya kotlinx.serialization,
-#    Gson/Moshi, Hilt, Parcelize, atau worker baru), perbarui file ini
-#    SEBELUM R8 diaktifkan untuk versi itu — lihat §5.10.
+# STATUS 2026-12-22 (worker R8, tim "optimasi gila"):
+# - Keep rules di bawah ini DIVERIFIKASI terhadap kode sumber nyata
+#   (bukan sekadar draf): nama package/class/interface dicocokkan dengan
+#   file .kt — lihat docs/analysis/R8-VALIDATION.md untuk bukti per aturan
+#   dan daftar risiko yang TIDAK bisa dibuktikan tanpa perangkat.
+# - R8 DIAKTIFKAN untuk build type DEBUG (isMinifyEnabled + shrinkResources
+#   di app/build.gradle.kts) supaya efeknya terukur lewat CI
+#   (:app:assembleDebug). RELEASE tetap isMinifyEnabled = false sampai
+#   keystore K1-K6 diputuskan Malik dan smoke test §8 lolos di perangkat.
+# - PERINGATAN TETAP BERLAKU: file ini BELUM PERNAH diuji oleh build R8
+#   yang sukses. Gradle rusak di VM ini, jadi validasi kompilasi R8 HANYA
+#   lewat GitHub Actions (CI run pertama setelah commit ini). Keep rule
+#   yang salah = runtime rusak. Risiko paling fatal: UniFFI/JNA (crash di
+#   start), Room (data library rusak), dan WorkManager (unduhan hilang
+#   DIAM-DIAM, termasuk setelah update / restart HP — lihat
+#   docs/analysis/PERF-R8-CONFIG.md §4, R1-R10).
+# - SEBELUM APK R8 (debug sekalipun) dianggap layak: baca log CI +
+#   mapping.txt / usage.txt / seeds.txt / configuration.txt di
+#   app/build/outputs/mapping/debug/. Audit usage.txt: TIDAK BOLEH ada
+#   class com.musictoday.** atau uniffi.musictoday_core.** yang terbuang.
+#   Lalu jalankan SELURUH smoke test PERF-R8-CONFIG.md §8.2 (A-F) pada
+#   APK R8, termasuk uji restart HP + update dari baseline (R10).
+#   Satu item kritis gagal -> R8 tidak naik rilis.
+# - Simpan mapping.txt bersama APK (tanpa itu crash release/debug tidak
+#   bisa di-deobfuscate). Workflow CI saat ini TIDAK meng-upload mapping —
+#   koordinator perlu menambahkannya (lihat R8-VALIDATION.md §4).
+# - R8 TIDAK BISA memenuhi target APK <= 5 MB sendirian: R8 hanya
+#   mengecilkan dex + resource, TIDAK menyentuh .so native (komponen
+#   terbesar). Target 5 MB dipenuhi lewat strip .so + split per ABI
+#   (keputusan N6 Malik 2026-12-21) — lihat docs/analysis/R8-STRIP-MEASURE.md.
+# - Berlaku untuk: AGP 8.7.3 / R8 full mode, compileSdk 35, minSdk 24.
+#   Dipakai bersama proguard-android-optimize.txt (dirujuk di
+#   app/build.gradle.kts untuk debug DAN release) + consumer rules dari
+#   AAR (Room, WorkManager, Media3, OkHttp, Coil, JNA, Compose).
+#   Prinsip: -keep hanya untuk yang diakses lewat JNI/refleksi/framework.
+#   Jangan tambah -keep class ** { *; } global — itu membatalkan R8.
+#   TIDAK ADA -dontwarn global / -ignorewarnings di file ini: error R8
+#   harus terlihat dan diperbaiki, bukan disembunyikan.
+# - Bila binding UniFFI di-regenerate (versi `uniffi` berubah), periksa
+#   ulang §5.1: nama package, interface UniffiLib, dan daftar
+#   Structure/Callback bisa berubah.
+#   Bila dependensi baru ditambah (khususnya kotlinx.serialization,
+#   Gson/Moshi, Hilt, Parcelize, atau worker baru), perbarui file ini
+#   SEBELUM R8 diaktifkan untuk versi itu — lihat §5.10.
 # =====================================================================
 
 # ---------------------------------------------------------------------
@@ -70,8 +67,15 @@
 #      UniffiLib, dan Structure/Callback diakses JNA lewat refleksi atas
 #      nama field + method. Rename apa pun di sini = crash di start.
 # ---------------------------------------------------------------------
-# Seluruh package binding: interface Lib, Structure, Callback,
-# data class, FfiConverter, BridgeException, MusicToday.
+# Seluruh package binding: interface UniffiLib (+ IntegrityCheckingUniffiLib
+# untuk checksum FFI), Structure (RustBuffer, ForeignBytes,
+# UniffiRustCallStatus, UniffiForeignFuture*), Callback
+# (UniffiRustFutureContinuationCallback, UniffiForeignFutureComplete*),
+# data class hasil generate, FfiConverter, BridgeException (sealed class),
+# dan object MusicToday. TERVERIFIKASI di
+# app/src/main/java/com/musictoday/rust/uniffi/musictoday_core/musictoday_core.kt
+# (3.454 baris; `Lib` di loadIndirect hanyalah parameter generic, BUKAN
+# nama interface — interface JNA-nya adalah UniffiLib, baris 803).
 -keep class uniffi.musictoday_core.** { *; }
 -keep interface uniffi.musictoday_core.** { *; }
 # JNA sendiri: proxy Library + Structure + Callback + Native.
@@ -98,9 +102,29 @@
 # ---------------------------------------------------------------------
 # Database + semua entitas + semua DAO: pertahankan nama class, field,
 # konstruktor, dan method — Room/KSP memetakannya ke skema SQLite.
+# TERVERIFIKASI: 7 entitas *Entity + 7 DAO *Dao di
+# app/src/main/java/com/musictoday/data/local/ (MusicDatabase.kt:
+# entities = Song, Favorite, History, Playlist, PlaylistSong, Queue,
+# Download; DAO: SongDao, FavoriteDao, HistoryDao, PlaylistDao,
+# PlaylistSongDao, QueueDao, DownloadDao).
 -keep class com.musictoday.data.local.MusicDatabase { *; }
 -keep class com.musictoday.data.local.*Entity { *; }
 -keep interface com.musictoday.data.local.*Dao { *; }
+# POJO hasil @Query / @Relation (PERBAIKAN 2026-12-22 — CELAH DRAF LAMA):
+# Song, Playlist, Download, PlaylistWithSongs, PlaylistSongPair adalah
+# data class BIASA (bukan @Entity), jadi TIDAK cocok dengan pola *Entity
+# di atas. Dipakai sebagai return type @Query (MusicDao.kt:
+# getAllSongsByPlaylist() -> List<PlaylistSongPair>) dan @Relation
+# (PlaylistWithSongs), serta model antar-lapisan (Song.toEntity() /
+# SongEntity.toSong(), SongEntity.kt). Secara teori R8 mempertahankan
+# anggotanya lewat reachability dari kode _Impl yang di-keep, tapi aturan
+# eksplisit ini menutup celah bila perilaku reachability berubah —
+# biaya ukuran nyaris nol (5 data class kecil).
+-keep class com.musictoday.data.local.Song { *; }
+-keep class com.musictoday.data.local.Playlist { *; }
+-keep class com.musictoday.data.local.Download { *; }
+-keep class com.musictoday.data.local.PlaylistWithSongs { *; }
+-keep class com.musictoday.data.local.PlaylistSongPair { *; }
 # Implementasi hasil generate KSP (MusicDatabase_Impl, SongDao_Impl, ...):
 # dibuat dan diakses Room lewat refleksi; jangan di-strip/di-rename.
 -keep class com.musictoday.data.local.**_Impl { *; }
@@ -134,9 +158,20 @@
 -keep class * extends androidx.work.WorkerFactory { *; }
 # Configuration.Provider di Application (tempat Factory didaftarkan).
 -keep class * implements androidx.work.Configuration$Provider { *; }
-# WorkManager + androidx.startup (initializer default WorkManager):
+# WorkManager: di-keep lebar (package-level) karena work yang sudah
+# di-enqueue tersimpan dengan nama class di DB internal WorkManager dan
+# pemulihan work memakai refleksi atas nama itu (R10). Consumer rules
+# WorkManager 2.10.0 sebenarnya sudah menutup sebagian besar; aturan ini
+# sabuk pengaman sampai usage.txt membuktikan apa yang boleh dipersempit
+# (lihat R8-VALIDATION.md §4).
 -keep class androidx.work.** { *; }
--keep class androidx.startup.** { *; }
+# androidx.startup: DIHAPUS 2026-12-22 — manifest me-remove
+# androidx.startup.InitializationProvider (tools:node="remove",
+# AndroidManifest.xml) dan tidak ada satu pun referensi kode ke
+# androidx.startup (hanya komentar di MusicTodayApp.kt:114). Keep lama
+# untuk androidx.startup.** adalah dead weight yang bertentangan dengan
+# manifest. Bila auto-init WorkManager dihidupkan lagi suatu hari,
+# kembalikan aturan ini.
 
 # ---------------------------------------------------------------------
 # 5.4  Media3 / ExoPlayer (R11-R12).
@@ -162,7 +197,7 @@
 # ---------------------------------------------------------------------
 # 5.5  OkHttp / Okio (R13) — unduhan DownloadWorker.
 # ---------------------------------------------------------------------
-# Sebagian besar ditutup consumer rules OkHttp 4.12.0; sisanya:
+# Sebagian besar ditutup consumer rules OkHttp 4.12.1; sisanya:
 -keep class okhttp3.** { *; }
 -keep class okio.** { *; }
 -dontwarn okhttp3.internal.**
@@ -184,7 +219,8 @@
 -keep class com.musictoday.ui.**.*ViewModel { *; }
 -keep class com.musictoday.ui.**.*ViewModel$* { *; }
 # Navigation Compose: rute + argumen StringType tidak butuh -keep khusus.
-# Compose runtime/compiler: ditutup consumer rules Compose BOM 2024.12.00.
+# Compose runtime/compiler: ditutup consumer rules Compose BOM 2024.12.01
+# (bukan 2024.12.00 — versi itu 404 di Google Maven, lihat build.gradle.kts).
 # Jangan tambah -keep untuk @Composable — tidak diperlukan.
 
 # ---------------------------------------------------------------------
