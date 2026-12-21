@@ -1110,3 +1110,105 @@ menyerahkan laporan (lihat "Laporan yang tidak ada").
   run #4 gagal di kspDebugKotlin, run #5 lolos ksp tapi gagal di
   compileDebugKotlin. Langkah "Unit tests" memakai continue-on-error,
   jadi suksesnya langkah itu TIDAK membuktikan tes lolos.
+
+## APK PERTAMA JADI + diverifikasi dari Drive (2026-12-22 05:59 WIB)
+- Run #6 (50819900172) sukses 21:18 WIB. Artifact diunduh Malik dari GitHub
+  ke PC-nya, lalu di-upload ke Google Drive; Muse mengunduhnya dari Drive
+  (drive.usercontent.google.com, lewati virus-scan warning) dan memverifikasi:
+  SHA-256 b80847e0506c64ec7f5253cb29e073af6a918bc2840ae4871d49311abf2045a0
+  COCOK dengan artifact GitHub; zip utuh (testzip OK); 2 APK valid
+  (AndroidManifest.xml + META-INF ada, .so sesuai ABI).
+- Ukuran (Task 6, pengukuran nyata): app-arm64-v8a-debug.apk 20.567.273 B
+  (~19,6 MiB), app-armeabi-v7a-debug.apk 18.789.097 B (~17,9 MiB).
+  Keduanya ~4x target ≤5 MB — target GAGAL pada build debug ini.
+  Penyebab terbesar (isi APK, tak terkompresi): dex ~33,9 MB total
+  (classes.dex 16,9 MB + classes10.dex 10,7 MB + classes11.dex 5,0 MB,
+  11 file dex — debug tanpa R8/minify), .so Rust 5,76 MB (arm64, belum
+  strip) / 3,98 MB (armv7), JNA ~2,3 MB (semua platform ikut terbungkus).
+  Tuas pengecilan: R8/minify (terbesar), strip .so (sudah dikonfig, butuh
+  rebuild .so), JNA (buang platform tak terpakai). applicationId
+  com.musictoday, versionCode 1, versionName 1.0.0, minSdk 24.
+- APK dikirim ke Malik sebagai lampiran chat 2026-12-22 05:59 WIB.
+  Unit test Kotlin tetap belum terverifikasi (continue-on-error).
+
+## Optimasi gila — gelombang datar 8 worker (2026-12-22 06:01-06:25 WIB)
+Perintah Malik 06:00 WIB ("ok lakukan optimasi gila"). Koordinator + 8 worker
+satu gelombang datar, semua selesai, tidak ada yang macet. Commit lokal
+(e96cdd5 -> 9ffacd0, tree bersih):
+- b437608 UKUR-BUILD baseline; d9cbe49 JNA trim; c986730 cold start;
+  62d578a R8 debug; cbb74ad rebuild .so strip; 564e368 audit dex;
+  9ffacd0 UKUR-BUILD keadaan akhir. (Entri ledger ini commit penutup.)
+- Atribusi campur (tidak ada yang hilang): blok debug R8 di build.gradle.kts
+  ikut tersapu ke commit d9cbe49 (shared tree; edit R8 belum ter-commit saat
+  worker JNA git add). Isi akhir benar dan lengkap.
+
+### Ukuran (semua angka diukur, kecuali yang ditandai MENUNGGU CI)
+- Baseline APK run #6: arm64 20.567.273 B (19,61 MiB), armv7 18.789.097 B
+  (17,92 MiB). Breakdown compressed: dex 13.255.134 B (identik kedua ABI;
+  uncompressed 33.867.300 B, 11 dex), .so Rust STORED 5.769.384 B (arm64) /
+  3.988.360 B (armv7), JNA 714.468 B, resources.arsc 606.780 B.
+  versionCode P3 §5.2 LULUS (keduanya versionCode 1, versionName 1.0.0,
+  dikonfirmasi ganda: output-metadata.json + aapt2 dump badging).
+- .so strip DIUKUR: arm64 5.759.288 -> 3.780.896 B (-34,4%), armv7
+  3.981.108 -> 2.413.320 B (-39,4%); total hemat 3.546.180 B. .so lama
+  SUDAH STALE (19 Des 19:12; api.rs/local.rs lebih baru). Binding UniFFI
+  TIDAK diregenerasi — tetap sinkron 16/16 checksum. .so baru HANYA di
+  commit lokal cbb74ad — BELUM di GitHub (biner, menunggu upload browser).
+- JNA trim (ESTIMASI dari byte dibuang, bukan build nyata): hemat ~714.468 B
+  (~0,7 MB) per APK — arm64 ~19.852.805 B, armv7 ~18.074.629 B. 7 file
+  (AIX/Darwin/Win32) dibuang via packaging.resources.excludes.
+- R8 MENUNGGU CI: minify+shrinkResources aktif untuk DEBUG (release tetap
+  false, tanpa keystore); keep rules divalidasi + 5 perbaikan (P1: keep 5
+  POJO Room yang lolos pola *Entity draf lama). Efek ukuran belum terukur.
+- Proyeksi MODEL (strip .so + JNA penuh, R8 belum dihitung): arm64
+  17.874.413 B (17,05 MiB), armv7 16.506.841 B (15,74 MiB).
+- VERDICT JUJUR: target ≤5 MB TIDAK tercapai oleh R8 + strip + JNA + split
+  ABI, bahkan bila semuanya sempurna. Setelah strip+JNA, sisa anggaran dex
+  (compressed) hanya ~625 KB — dex harus menyusut ~95,3%. Dex compressed
+  saja sudah 2,53x target. Jalan keluar (audit dependensi besar-besaran /
+  revisi target / arsitektur ulang) perlu keputusan Malik — di luar mandat.
+- Dex audit: Compose 43,4% byte kode; Media3 14,2%; Guava transitif 6,4%
+  (2.134 kelas); kode aplikasi hanya 2,9%; DEBUG_INFO 3.399.561 B
+  (debug-only). NOL dependensi aman baru yang bisa dihapus (semua 21
+  dependensi langsung terkonfirmasi dipakai). Koreksi model anggaran:
+  dex di-deflate (rasio 39,1%), .so STORED; anggaran dex stored yang benar
+  ~1,6 MB (bukan ~3,3 MB) — estimasi R8 P1 (2,2 MB) pun tidak muat.
+
+### CI — push sukses, build GAGAL (penyebab belum diketahui)
+- Push 1 batch (9 file teks) ke branch plan/rebuild-2026-12-20: commit
+  GitHub b08aabbae77110b5eb6d56dbaff24764511abbe7 (disetujui Malik, tanpa
+  retry). Sync record 12 entri.
+- Run baru 50923301151 (https://github.com/Revxzz/music/actions/runs/50923301151)
+  selesai 23:19:33Z, conclusion FAILURE di "Build debug APK (split per
+  ABI)" (~2m48s, gagal cepat). Penyebab pasti TIDAK diketahui — log harus
+  dibaca lewat browser Malik. Kemungkinan terkait R8, tapi HARUS dikonfirmasi
+  dari log, jangan berspekulasi. Tidak ada artifact (total_count 0) — tidak
+  ada angka ukuran APK baru. Unit tests "success" tapi continue-on-error =
+  bukan bukti tes lolos.
+- TERTINGGAL setelah push: 564e368 (DEX-AUDIT-GILA.md, teks), 9ffacd0
+  (SIZE-BEFORE-AFTER.md update, teks), cbb74ad (2 .so strip, BINER —
+  menunggu upload browser Malik). CI run 50923301151 masih memakai .so
+  lama (fakta, bukan klaim penyebab gagal).
+
+### Temuan penting lain
+- JNA: jar 5.16.0 TIDAK mengandung dispatch lib android-* sama sekali dan
+  APK tidak punya lib/<abi>/libjnidispatch.so. Bila Native.load JNA butuh
+  libjnidispatch.so, panggilan pertama ke Rust core via UniFFI berpotensi
+  UnsatisfiedLinkError. Kondisi PRA-EKSISTING (trim tidak memperbaiki /
+  memperburuk). Opsi: paketkan libjnidispatch.so Android ke jniLibs, pakai
+  AAR JNA, atau migrasi binding ke JNI. Perlu keputusan.
+- R8: workflow CI TIDAK meng-upload mapping.txt — perlu ditambahkan, kalau
+  tidak crash APK R8 tidak bisa di-deobfuscate. Risiko baru: step "Unit
+  tests" bisa gagal karena test debug berjalan di atas class hasil R8.
+  Smoke test perangkat (PERF-R8-CONFIG.md §8.2 A-F) belum satu pun
+  dijalankan; uji D termasuk restart HP + update dari baseline (R10).
+- Cold start: DIKERJAKAN reportFullyDrawn() saat Home tampil + stempel
+  Log.d("ColdStart") sementara (core/engine, ditandai hapus sebelum rilis).
+  DITUNDA: newWithCache async-init (risiko instance kedua, langgar F1/F4),
+  getEngine lazy (dipakai MainActivity di 3 tempat), TTFD request paling
+  lambat (perubahan perilaku UI), installSplashScreen (butuh dependensi
+  baru), Coil cap/LoadControl (tuning tanpa angka). Semua angka cold
+  start/RAM BELUM TERUKUR (tidak ada perangkat).
+- Regresi HIJAU: cargo test 136/0/20, clippy 0 warning, fmt bersih, build
+  0 warning — baseline (e96cdd5) dan final (9ffacd0) identik. Tidak ada
+  kode Rust yang berubah (git diff core/src|tests|Cargo.* kosong).

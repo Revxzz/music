@@ -81,6 +81,15 @@
 # JNA sendiri: proxy Library + Structure + Callback + Native.
 -keep class com.sun.jna.** { *; }
 -keep interface com.sun.jna.** { *; }
+# JNA membawa kode AWT desktop (com.sun.jna.Native$AWT,
+# com.sun.jna.platform.win32.*) yang merujuk java.awt.* — class yang
+# TIDAK ADA di Android dan tidak pernah dipanggil di sini (tidak ada
+# komponen AWT di aplikasi Android). R8 abort dengan "Missing classes
+# detected" bila -dontwarn ini tidak ada (run CI 50923301151,
+# :app:minifyDebugWithR8, 2026-12-22). -dontwarn ini BERTARGET
+# (hanya java.awt), BUKAN -dontwarn global — error R8 lain tetap
+# terlihat dan harus diperbaiki.
+-dontwarn java.awt.**
 # Struktur JNA wajib mempertahankan field + konstruktor + ByValue/ByReference.
 -keep class * extends com.sun.jna.Structure { *; }
 -keep class * implements com.sun.jna.Callback { *; }
