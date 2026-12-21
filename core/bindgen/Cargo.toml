@@ -1,0 +1,14 @@
+[package]
+name = "musictoday-bindgen"
+version = "0.1.0"
+edition = "2021"
+description = "Local uniffi-bindgen CLI for musictoday-core (uniffi 0.29.5 ships no installable binary crate, only uniffi::cli::uniffi_bindgen_main). Build tool only, not shipped in the app."
+
+[[bin]]
+name = "musictoday-bindgen"
+path = "src/main.rs"
+
+[dependencies]
+# Exact pin: the bindgen version must match the `uniffi` version in
+# core/Cargo.toml, or the metadata format in the .so may not parse.
+uniffi = { version = "=0.29.5", features = ["cli"] }

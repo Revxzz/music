@@ -1,0 +1,67 @@
+[package]
+name = "musictoday-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "musictoday_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+# UniFFI: exposes YtapiClient to Kotlin (Task 3 bridge). The proc-macro
+# API is used (no .udl file); `uniffi::setup_scaffolding!()` in lib.rs
+# generates the FFI exports, and `uniffi-bindgen` generates the Kotlin.
+uniffi = "0.29"
+# rustls-tls-native-roots: TLS stays pure Rust. MODEL KEPERCAYAAN
+# (S-01, diperbaiki Fix Pass 3 — komentar lama di sini SALAH): trust
+# anchor efektif = Mozilla webpki-roots bundle yang dibekukan saat
+# compile; root native DITAMBAHKAN bila ditemukan dan berhasil di-parse.
+# Di HP Android stok, openssl-probe tidak menemukan store Android
+# (/apex/com.android.conscrypt/cacerts dan
+# /system/etc/security/cacerts tidak di-probe, hanya PEM di
+# /etc/ssl/certs + path Termux), jadi yang dipercaya praktis HANYA
+# bundle webpki-roots — BUKAN "Android's store". Akibatnya:
+# pembaruan/pencabutan root oleh Android diabaikan, CA yang dipasang
+# pengguna tidak dipercaya jalur Rust, dan Network Security Config
+# platform tidak berlaku untuk client ini. Konsekuensi sandbox: egress
+# proxy di sini lolos karena CA-nya ada di /etc/ssl/certs Linux; di HP,
+# proxy yang sama akan gagal — tes live di sandbox TIDAK membuktikan
+# perilaku TLS di perangkat. Uji TLS di HP nyata sebelum rilis pertama.
+# Pinning belum dipakai (butuh keputusan Malik, lihat
+# docs/analysis/SECURITY-FIXES.md). webpki-roots saja gagal di sandbox
+# ini karena egress proxy me-re-sign TLS dengan CA-nya sendiri, yang
+# hidup di system store, bukan di root Mozilla.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "rustls-tls-native-roots"] }
+
+# Tindak lanjut keputusan split ABI (N6, Malik 2026-12-21 02:12 WIB;
+# docs/analysis/PERF-ABI-SPLIT.md §8 butir 1 dan §11):
+# strip .so HARUS menjadi bagian build, bukan strip manual ad-hoc.
+# `strip = true` membuang .symtab/.strtab dari cdylib release
+# (hemat terukur pada salinan /tmp dengan llvm-strip NDK 27.2.12479018:
+# arm64 5.759.288 -> 3.782.752 B, -34%; armv7 3.981.108 -> 2.413.708 B,
+# -39%; diukur ulang 2026-12-21 ~10:06 WIB, HEAD 0d622ae).
+# Tanpa ini, varian arm64 saja sudah melebihi anggaran 5 MiB sebelum dex.
+#
+# YANG SENGAJA TIDAK DISETEL DI SINI (butuh rebuild .so + ukur ulang,
+# dampak BELUM TERVERIFIKASI — jangan klaim angka sebelum diukur):
+#   opt-level = "z"   — menekan .text (arm64 2,40 MB, didorong stack
+#                       reqwest/hyper/rustls/ring + serde_json per model);
+#                       mengubah codegen, risiko perilaku panic di JNI.
+#   lto = true        — link-time optimization atas cdylib+rlib; waktu
+#                       build naik, interaksi dengan UniFFI FFI belum diuji.
+#   codegen-units = 1 — melengkapi LTO; sama, belum diuji.
+#   panic = "abort"   — membuang backtrace gimli + unwind
+#                       (.eh_frame + .gcc_except_table arm64 ~604 KB),
+#                       TAPI mengubah perilaku panic Rust di boundary JNI
+#                       (abort proses, bukan unwind) — keputusan keamanan/
+#                       perilaku, bukan sekadar ukuran. Minta keputusan
+#                       koordinator/Malik sebelum dipakai.
+# Strip saja yang diterapkan sekarang karena ia hanya membuang tabel
+# simbol (bukan kode): risiko runtime praktis nol, dan hasilnya sudah
+# terukur pada salinan. Rebuild .so + verifikasi load UniFFI tetap
+# menjadi tugas agen build (Gradle diblokir di VM ini).
+[profile.release]
+strip = true

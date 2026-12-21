@@ -1,0 +1,134 @@
+package com.musictoday.ui.search
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.musictoday.data.MusicRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.launch
+import uniffi.musictoday_core.MusicItem
+
+/** State layar Search. Error memakai teks Bahasa Indonesia, bukan crash. */
+sealed interface SearchUiState {
+    data object Idle : SearchUiState
+    data object Loading : SearchUiState
+    data class Success(val topResult: MusicItem?, val results: List<MusicItem>) : SearchUiState
+    data class Error(val message: String) : SearchUiState
+    data object Empty : SearchUiState
+}
+
+/**
+ * Filter pencarian. [apiValue] adalah nilai parameter `filter` API
+ * (`null` = Semua, tanpa parameter filter).
+ *
+ * CATATAN: hanya `songs` yang teruji live (docs/API-CONTRACT.md);
+ * `albums`/`artists`/`playlists` mengikuti pola penamaan yang sama dan
+ * perlu diprove saat pengujian manual.
+ */
+enum class SearchFilter(val label: String, val apiValue: String?) {
+    ALL("Semua", null),
+    SONGS("Lagu", "songs"),
+    ALBUMS("Album", "albums"),
+    ARTISTS("Artis", "artists"),
+    PLAYLISTS("Playlist", "playlists"),
+}
+
+/**
+ * ViewModel layar Search (Task 5A).
+ *
+ * Hanya bergantung pada [MusicRepository]. Query di-debounce
+ * ([debounceMillis], default 300 ms) supaya tiap ketikan tidak langsung
+ * memanggil API; ganti filter memicu pencarian ulang dengan query yang
+ * sama. Query kosong tidak memanggil repository.
+ *
+ * Pencarian memakai `collectLatest`: saat query/filter berubah, pencarian
+ * yang sedang berjalan dibatalkan (mid-flight) dan pencarian baru dimulai
+ * dengan state [SearchUiState.Loading], sehingga hasil basi tidak pernah
+ * menimpa hasil terbaru.
+ */
+@OptIn(FlowPreview::class)
+class SearchViewModel(
+    private val repository: MusicRepository,
+    private val debounceMillis: Long = 300,
+) : ViewModel() {
+
+    private val queryFlow = MutableStateFlow("")
+    private val filterFlow = MutableStateFlow(SearchFilter.ALL)
+
+    private val _query = MutableStateFlow("")
+    val query: StateFlow<String> = _query.asStateFlow()
+
+    private val _selectedFilter = MutableStateFlow(SearchFilter.ALL)
+    val selectedFilter: StateFlow<SearchFilter> = _selectedFilter.asStateFlow()
+
+    private val _uiState = MutableStateFlow<SearchUiState>(SearchUiState.Idle)
+    val uiState: StateFlow<SearchUiState> = _uiState.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            combine(
+                queryFlow.debounce(debounceMillis),
+                filterFlow,
+            ) { query, filter -> query to filter }
+                .collectLatest { (query, filter) ->
+                    if (query.isBlank()) {
+                        _uiState.value = SearchUiState.Idle
+                    } else {
+                        search(query.trim(), filter)
+                    }
+                }
+        }
+    }
+
+    fun onQueryChange(newQuery: String) {
+        _query.value = newQuery
+        queryFlow.value = newQuery
+    }
+
+    fun onFilterSelected(filter: SearchFilter) {
+        _selectedFilter.value = filter
+        filterFlow.value = filter
+    }
+
+    /** Ulangi pencarian terakhir (dipakai tombol "Coba lagi"). */
+    fun retry() {
+        val currentQuery = _query.value
+        if (currentQuery.isBlank()) return
+        viewModelScope.launch {
+            search(currentQuery.trim(), _selectedFilter.value)
+        }
+    }
+
+    private suspend fun search(query: String, filter: SearchFilter) {
+        _uiState.value = SearchUiState.Loading
+        try {
+            val response = repository.search(query, filter.apiValue)
+            // Guard hasil basi: bila pencarian ini sudah dibatalkan
+            // (mis. repository tidak kooperatif terhadap pembatalan,
+            // seperti panggilan blocking), jangan publikasikan hasilnya.
+            currentCoroutineContext().ensureActive()
+            _uiState.value =
+                if (response.topResult == null && response.results.isEmpty()) {
+                    SearchUiState.Empty
+                } else {
+                    SearchUiState.Success(response.topResult, response.results)
+                }
+        } catch (e: CancellationException) {
+            // Pembatalan oleh collectLatest bukan error: lempar ulang
+            // supaya tidak tertelan catch Exception dan menjadi Error.
+            throw e
+        } catch (e: Exception) {
+            _uiState.value = SearchUiState.Error(
+                "Pencarian gagal. Periksa koneksi internet, lalu coba lagi.",
+            )
+        }
+    }
+}
