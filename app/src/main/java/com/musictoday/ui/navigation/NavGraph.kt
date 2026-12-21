@@ -167,7 +167,12 @@ fun MusicTodayNavGraph(
     playbackEnded: Flow<String>? = null,
     modifier: Modifier = Modifier,
 ) {
-    val onBack = { navController.popBackStack() }
+    // popBackStack() mengembalikan Boolean; onBack disimpan sebagai
+    // () -> Unit supaya bisa diteruskan ke layar yang menunggu callback
+    // Unit (tanpa anotasi tipe, val ini terinferensi () -> Boolean dan
+    // Kotlin menolak meneruskannya ke parameter () -> Unit — 5 error
+    // compileDebugKotlin di run CI 50809564238).
+    val onBack: () -> Unit = { navController.popBackStack() }
     val onSongOpened: (MusicItem) -> Unit = { item ->
         nowPlaying.open(
             songId = item.id,

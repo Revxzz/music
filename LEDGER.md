@@ -1092,3 +1092,21 @@ menyerahkan laporan (lihat "Laporan yang tidak ada").
   apa adanya, bukan bagian dari perbaikan ini.)
 - MoodsScreen tetap tanpa route (temuan lama UX-05) — file tetap dikompilasi
   meski belum dipakai; bukan penyebab gagal.
+
+## Build #5 gagal — NavGraph.kt: onBack () -> Boolean vs () -> Unit (2026-12-21 20:57 WIB)
+- Run 50809564238 (commit 4573be0) gagal di :app:compileDebugKotlin, 5 error
+  yang sama: "Argument type mismatch: actual type is
+  'kotlin.Function0<kotlin.Boolean>', but 'kotlin.Function0<kotlin.Unit>'
+  was expected" di NavGraph.kt:262, 278, 294, 336, 371.
+  Akar: `val onBack = { navController.popBackStack() }` terinferensi
+  () -> Boolean; nilai fungsi yang sudah disimpan TIDAK bisa dikonversi
+  Kotlin ke () -> Unit (konversi Unit hanya berlaku untuk lambda literal
+  dan referensi fungsi di posisi itu). Semua 5 pemakaian (Artist/Album/
+  PlaylistScreen onBack + 2x BackButton) meneruskan val yang sama.
+- Perbaikan: `val onBack: () -> Unit = { navController.popBackStack() }`
+  (NavGraph.kt:175) + komentar penjelas. Tidak ada pola serupa lain di
+  app/src/main/java (satu-satunya pemakaian popBackStack).
+- Koreksi atas catatan sebelumnya: kompilasi Kotlin BELUM terbukti oleh CI —
+  run #4 gagal di kspDebugKotlin, run #5 lolos ksp tapi gagal di
+  compileDebugKotlin. Langkah "Unit tests" memakai continue-on-error,
+  jadi suksesnya langkah itu TIDAK membuktikan tes lolos.
