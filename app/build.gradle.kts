@@ -131,6 +131,10 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("io.coil-kt.coil3:coil-compose:3.0.4")
+    // Coil 3 TIDAK menyertakan network fetcher bawaan (berbeda dengan Coil 2):
+    // tanpa ini, SEMUA cover art remote gagal dimuat diam-diam (dex APK v3:
+    // nol class coil3/network/**). Perbaikan "tidak ada gambar" 2026-12-22.
+    implementation("io.coil-kt.coil3:coil-network-okhttp:3.0.4")
 
     // Media3 playback (Task 3)
     implementation("androidx.media3:media3-exoplayer:$media3")
@@ -159,7 +163,14 @@ dependencies {
     // ke lib/<abi>/ — persis yang dicari System.loadLibrary("jnidispatch").
     // Split ABI sudah membatasi ke arm64-v8a + armeabi-v7a, jadi .so AAR
     // untuk x86/x86_64/mips/armeabi tidak ikut masuk APK.
-    implementation("net.java.dev.jna:jna:5.16.0@aar")
+    // 5.16.0 -> 5.17.0 (perbaikan crash-on-launch APK v3, 2026-12-22):
+    // JNA 5.16.0 SIGSEGV di JNI_OnLoad pada Android 15 dengan page size
+    // 16 KB (upstream issue #1647, Pixel 9 ARM64 Android 15 16 KB:
+    // System.loadLibrary("jnidispatch") tampak "ok" lalu Fatal signal 11
+    // di libjnidispatch.so); changelog resmi JNA 5.17.0: "#1647: Fix calls
+    // to jnidispatch on Android with 16KB page size (part 2)". 5.17.0
+    // terverifikasi ada di Maven Central (rilis 16 Mar 2025).
+    implementation("net.java.dev.jna:jna:5.17.0@aar")
 
     // Unit tests
     testImplementation("junit:junit:4.13.2")

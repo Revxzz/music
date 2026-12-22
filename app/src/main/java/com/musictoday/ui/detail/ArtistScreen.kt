@@ -24,6 +24,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -39,10 +40,13 @@ import uniffi.musictoday_core.Thumbnail
 // ---------------------------------------------------------------------------
 
 /** Thumbnail kecil (<= 120) dari daftar thumbnail detail; fallback ke yang terkecil. */
-internal fun List<Thumbnail>.smallThumbnail(): Thumbnail? =
-    filter { (it.width?.toInt() ?: Int.MAX_VALUE) <= 120 }
+internal fun List<Thumbnail>.smallThumbnail(): Thumbnail? {
+    // Abaikan URL kosong: AsyncImage(model = "") gagal diam-diam.
+    val usable = filter { it.url.isNotBlank() }
+    return usable.filter { (it.width?.toInt() ?: Int.MAX_VALUE) <= 120 }
         .maxByOrNull { it.width?.toInt() ?: 0 }
-        ?: minByOrNull { it.width?.toInt() ?: Int.MAX_VALUE }
+        ?: usable.minByOrNull { it.width?.toInt() ?: Int.MAX_VALUE }
+}
 
 /** "m:ss" dari durasi detik; "-" bila tidak ada. */
 internal fun formatDurationSeconds(seconds: ULong?): String {
@@ -74,6 +78,8 @@ internal fun MusicItemRow(
                     model = thumb.url,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
+                    placeholder = ColorPainter(MaterialTheme.colorScheme.surfaceVariant),
+                    error = ColorPainter(MaterialTheme.colorScheme.surfaceVariant),
                     modifier = Modifier.size(48.dp),
                 )
             } else {
@@ -203,6 +209,8 @@ fun ArtistScreen(
                                     model = thumb.url,
                                     contentDescription = "Foto ${artist.name}",
                                     contentScale = ContentScale.Crop,
+                                    placeholder = ColorPainter(MaterialTheme.colorScheme.surfaceVariant),
+                                    error = ColorPainter(MaterialTheme.colorScheme.surfaceVariant),
                                     modifier = Modifier
                                         .size(96.dp)
                                         .clip(CircleShape),

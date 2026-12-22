@@ -193,10 +193,13 @@ interface MusicRepository {
 data class SectionUi(val title: String, val items: List<MusicItem>)
 
 /** Thumbnail kecil (lebar <= 120) untuk daftar; null bila tidak ada. */
-fun MusicItem.smallThumbnail(): Thumbnail? =
-    thumbnails.filter { (it.width?.toInt() ?: Int.MAX_VALUE) <= 120 }
+fun MusicItem.smallThumbnail(): Thumbnail? {
+    // Abaikan URL kosong: AsyncImage(model = "") gagal diam-diam.
+    val usable = thumbnails.filter { it.url.isNotBlank() }
+    return usable.filter { (it.width?.toInt() ?: Int.MAX_VALUE) <= 120 }
         .maxByOrNull { it.width?.toInt() ?: 0 }
-        ?: thumbnails.minByOrNull { it.width?.toInt() ?: Int.MAX_VALUE }
+        ?: usable.minByOrNull { it.width?.toInt() ?: Int.MAX_VALUE }
+}
 
 /**
  * Implementasi nyata lewat jembatan UniFFI. Panggilan bridge bersifat

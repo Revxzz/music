@@ -93,9 +93,27 @@ class PlaybackService : MediaSessionService() {
         // adalah onAddMediaItems (play-by-mediaId) + ForwardingPlayer
         // (pause/stop). setCallback hanya menerima satu argumen.
         val sessionPlayer = SessionPlayer(player, repository) { stopSelf() }
-        mediaSession = MediaSession.Builder(this, sessionPlayer)
-            .setCallback(SessionCallback(repository, executor))
-            .build()
+        // Perbaikan crash-on-launch APK v3 (2026-12-22): bila build
+        // MediaSession gagal (mis. perangkat/ROM menolak sesi), service
+        // TIDAK BOLEH membunuh aplikasi — lanjut tanpa media session
+        // (mediaSession null → onGetSession null, yang diizinkan
+        // MediaSessionService). Pemutaran dari UI tetap jalan lewat
+        // mesin bersama (getEngine) + repository; yang hilang hanya
+        // notifikasi media / kontrol lock-screen / Android Auto.
+        // Executor resolve tetap dibuat di atas dan tetap dimatikan di
+        // onDestroy seperti sebelumnya.
+        mediaSession = try {
+            MediaSession.Builder(this, sessionPlayer)
+                .setCallback(SessionCallback(repository, executor))
+                .build()
+        } catch (e: Exception) {
+            Log.e(
+                "PlaybackService",
+                "MediaSession.Builder.build() gagal — lanjut tanpa media session",
+                e,
+            )
+            null
+        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =

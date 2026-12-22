@@ -1370,3 +1370,46 @@ satu gelombang datar, semua selesai, tidak ada yang macet. Commit lokal
     terakhir — watcher posisi while(true)+delay(500) membuat runTest tak
     pernah idle. Loop produksi tidak diubah.
 - Pembuktian akhir lewat CI setelah push (commit 65b5f11).
+
+## Crash saat buka + tidak ada gambar (APK v3, laporan Malik 08:03-08:11 WIB; diagnosis + perbaikan 08:23 WIB, commit d55c116 + e819a4b)
+- Laporan Malik: APK arm64 v3 crash LANGSUNG tanpa layar apa pun; "apk blm
+  ada gambar juga"; perintah: fix semua sampai siap pakai.
+- Diagnosis (koordinator + 7 worker, diverifikasi Muse):
+  * Crash paling mungkin: JNA 5.16.0 SIGSEGV di JNI_OnLoad pada Android 15
+    page size 16 KB (upstream issue #1647, diperbaiki di JNA 5.17.0;
+    gejala persis: loadLibrary tampak ok lalu Fatal signal 11 di
+    libjnidispatch.so). Semua cek statis lolos (.so valid, align 16 KB,
+    tanpa TEXTREL, checksum binding vs .so 17/17) — bug runtime yang tak
+    terlihat dari ELF. BELUM TERBUKTI: HP Malik harus Android 15 + 16 KB
+    page (butuh model HP / versi Android / logcat untuk memastikan).
+  * Cacat struktural TERBUKTI dari kode: createSharedCore() hanya catch
+    (e: Exception); UnsatisfiedLinkError dkk. adalah Error yang lolos dan
+    membunuh launch; fallback MusicToday() berada DI LUAR try.
+  * Gambar TERBUKTI dari dex (diverifikasi ulang Muse: 0 refs coil3/network,
+    hanya fetcher lokal): Coil 3 TIDAK menyertakan network fetcher;
+    proyek hanya depend coil-compose:3.0.4 — semua cover art remote gagal
+    diam-diam di 9 call site tanpa placeholder/error. Ikon launcher BUKAN
+    rusak (ic_launcher.png ada di 5 densitas; desainnya saja generik).
+- Perbaikan d55c116 (3 file): JNA 5.16.0@aar -> 5.17.0@aar (HTTP 200 Maven
+  Central, diverifikasi Muse); createSharedCore() kembalikan MusicToday?
+  dengan catch (Throwable) per percobaan, fallback di dalam try sendiri;
+  onCreate() bungkus akuisisi core dalam try/catch Throwable; sharedCore
+  nullable + isCoreAvailable; mode terdegradasi dengan
+  UnavailableMusicRepository/AudioSource/DownloadUrlProvider (melempar
+  IllegalStateException berbahasa Indonesia; semua pemanggil sudah
+  menangkap Exception); MediaSession.Builder.build() dibungkus try/catch.
+  Diverifikasi Muse: diff dibaca penuh; interface lengkap (9 method
+  abstrak MusicRepository + default ter-cover; AudioSource/DownloadUrl-
+  Provider lengkap); sharedCore hanya dibaca SharedCoreWiringTest.
+- Perbaikan e819a4b (9 file): tambah coil-network-okhttp:3.0.4 (HTTP 200
+  Maven Central); 9 call site AsyncImage dapat placeholder + error
+  ColorPainter(surfaceVariant); smallThumbnail() abaikan URL kosong.
+  Diverifikasi Muse: diff dibaca penuh.
+- Yang TIDAK diubah: ExoPlayer.Builder.build() di getEngine (membuatnya
+  nullable merembet ke NavGraph + semua ViewModel; tidak bisa dibuktikan
+  aman); ikon launcher (butuh desain ulang, bukan bug).
+- Kompilasi Kotlin HANYA bisa dibuktikan CI (Gradle tidak jalan di VM
+  ini); cargo test 136/0/20 (koordinator; Rust tidak tersentuh kedua
+  commit ini). Tidak ada tes yang dilemahkan.
+- Pembuktian akhir: push kedua commit ini, pantau CI run berikutnya
+  (APK baru berisi JNA 5.17.0 + fetcher Coil + perbaikan 13 tes).
