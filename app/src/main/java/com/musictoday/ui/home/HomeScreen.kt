@@ -1,7 +1,6 @@
 package com.musictoday.ui.home
 
 import android.app.Activity
-import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,29 +62,47 @@ fun HomeScreen(
     val uiState by viewModel.uiState.collectAsState()
     val isFallbackActive by viewModel.isFallbackActive.collectAsState()
 
+    // BUG (audit runtime 2026-12-22, C2): flag fallback hanya dibaca di
+    // dalam load(), jadi bila fallback aktif saat pengguna di layar lain
+    // lalu kembali ke Home, banner "Mode cadangan" tidak tampil sampai
+    // Home di-retry. Baca ulang tiap kali layar masuk komposisi
+    // (navigasi kembali = masuk komposisi ulang, LaunchedEffect(Unit)
+    // jalan lagi); pembacaannya best-effort dan murah (flag atomik).
+    LaunchedEffect(Unit) {
+        viewModel.refreshFallbackFlag()
+    }
+
     // Cold start GILA (COLDSTART-RAM.md §8, butir 4): sinyal "fully
     // drawn" resmi untuk pengukuran TTFD. Saat Home pertama kali keluar
     // dari Loading (Success / Empty / Error — konten pertama yang
     // dilihat pengguna), beri tahu sistem bahwa aplikasi sudah tergambar
     // penuh; logcat mencatat `Fully drawn ... in ...ms` untuk batch
-    // ukur (§5.3). Hanya sekali per proses (guard `reported`): refresh
-    // atau retry sesudahnya bukan cold start. Bila Home tidak pernah
-    // keluar dari Loading (jaringan menggantung), sinyal tidak dikirim
-    // — sistem tetap mencatat `Displayed` dari frame pertama, jadi
-    // pengukuran TTID tidak hilang. Tidak ada perilaku yang berubah:
+    // ukur (§5.3). Hanya sekali (guard `reported` + framework sendiri
+    // mengabaikan panggilan ulang per activity): refresh atau retry
+    // sesudahnya bukan cold start. Bila Home tidak pernah keluar dari
+    // Loading (jaringan menggantung), sinyal tidak dikirim — sistem
+    // tetap mencatat `Displayed` dari frame pertama, jadi pengukuran
+    // TTID tidak hilang. Tidak ada perilaku yang berubah:
     // `reportFullyDrawn()` murni sinyal pengukuran, tanpa SplashScreen
     // library (lihat §8 butir 4 kenapa `installSplashScreen()` ditunda).
+    //
+    // D4 (gelombang 50 agent): tunggu SATU frame lewat `withFrameNanos`
+    // sebelum melapor. `LaunchedEffect` jalan setelah rekomposisi
+    // commit, TAPI sebelum frame berisi konten baru itu digambar —
+    // melapor di situ terlalu dini (sinyal mendahului gambar sampai
+    // satu frame). Setelah `withFrameNanos` kembali, frame yang
+    // menggambar konten sudah diproduksi, jadi sinyal tepat saat UI
+    // pertama benar-benar selesai digambar. Pola yang sama dipakai
+    // MainActivity untuk startService setelah frame pertama. Thumbnail
+    // sengaja TIDAK ditunggu (placeholder sudah tampil; menunggu
+    // gambar jaringan membuat TTFD tak terbatas jaringan).
     val context = LocalContext.current
     var fullyDrawnReported by remember { mutableStateOf(false) }
     LaunchedEffect(uiState) {
         if (!fullyDrawnReported && uiState !is HomeUiState.Loading) {
             fullyDrawnReported = true
+            withFrameNanos { }
             (context as? Activity)?.reportFullyDrawn()
-            Log.d(
-                "ColdStart",
-                "reportFullyDrawn: Home pertama tampil " +
-                    "(${uiState::class.simpleName})",
-            )
         }
     }
 

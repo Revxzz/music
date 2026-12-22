@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -65,6 +66,10 @@ fun LibraryScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    // Ada data = salah satu seksi sudah terisi dari muatan sebelumnya.
+    val hasData = state.favorites.isNotEmpty() || state.history.isNotEmpty() ||
+        state.playlists.isNotEmpty() || state.downloads.isNotEmpty()
+    val errorMessage = state.error
 
     Column(modifier.fillMaxSize()) {
         Text(
@@ -73,12 +78,27 @@ fun LibraryScreen(
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 8.dp),
         )
         when {
-            state.isLoading -> LibraryLoadingState("Memuat library…")
-            state.error != null -> LibraryErrorState(
-                message = state.error ?: "",
+            // C4: spinner / error layar penuh HANYA bila belum ada data.
+            // Dulu error != null selalu menelan seluruh layar: gagal hapus
+            // favorit / hapus playlist / refresh ulang membuat library
+            // yang sudah valid (state tetap menyimpan list-nya) hilang
+            // di balik layar error, dan tiap hapus mem-flash spinner
+            // karena refresh() menyalakan isLoading. Kini data yang
+            // sudah ada tetap tampil; error jadi banner di atas konten.
+            state.isLoading && !hasData -> LibraryLoadingState("Memuat library…")
+            errorMessage != null && !hasData -> LibraryErrorState(
+                message = errorMessage,
                 onRetry = { viewModel.refresh() },
             )
             else -> LazyColumn(Modifier.fillMaxSize()) {
+                if (errorMessage != null) {
+                    item {
+                        LibraryErrorBanner(
+                            message = errorMessage,
+                            onRetry = { viewModel.refresh() },
+                        )
+                    }
+                }
                 // F3: antrean tiap seksi, dibangun sekali dari state.
                 val favoriteTracks = state.favorites.map { it.toQueueTrack() }
                 val downloadTracks = state.downloads.map { QueueTrack(it.songId) }
@@ -171,6 +191,31 @@ private fun LibraryErrorState(message: String, onRetry: () -> Unit) {
             Text(message, style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.height(12.dp))
             Button(onClick = onRetry) { Text("Coba lagi") }
+        }
+    }
+}
+
+/** Banner error di atas konten (dipakai bila data sudah ada): library tetap terlihat. */
+@Composable
+private fun LibraryErrorBanner(message: String, onRetry: () -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        shape = MaterialTheme.shapes.medium,
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onRetry) { Text("Coba lagi") }
         }
     }
 }

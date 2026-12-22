@@ -68,3 +68,17 @@ fn default_limit_keeps_small_entries() {
         assert_eq!(cache.get(key, 3600).as_deref(), Some(r#"{"success":true}"#));
     }
 }
+
+#[test]
+fn invalidate_removes_entry_and_missing_key_is_fine() {
+    // C11 (sapu bug runtime 2026-12-22): entri cache yang gagal
+    // di-parse harus bisa dihapus supaya panggilan berikut mengambil
+    // ulang dari jaringan, bukan gagal sampai TTL habis.
+    let cache = FileCache::new(tmpdir("invalidate"));
+    cache.put("home", r#"{"success":true}"#).unwrap();
+    assert!(cache.get("home", 3600).is_some());
+    cache.invalidate("home");
+    assert_eq!(cache.get("home", 3600), None);
+    // Menghapus kunci yang tidak ada bukan error.
+    cache.invalidate("tidak-ada");
+}

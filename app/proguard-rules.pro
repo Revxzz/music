@@ -26,6 +26,18 @@
 # - Simpan mapping.txt bersama APK (tanpa itu crash release/debug tidak
 #   bisa di-deobfuscate). Workflow CI saat ini TIDAK meng-upload mapping —
 #   koordinator perlu menambahkannya (lihat R8-VALIDATION.md §4).
+# - AUDIT B11 2026-12-22 (gelombang 50 agent, paket ukuran APK):
+#   (a) §5.9 DIKOREKSI — blanket keep kotlinx.serialization.** BUKAN
+#   no-op: menahan 257 class mati di APK v3 R8; sudah DIHAPUS (bukti di
+#   §5.9 + docs/analysis/R8-AUDIT-B11.md). (b) §5.6 DITAMBAH keep
+#   eksplisit ServiceLoader fetcher Coil-OkHttp (sabuk pengaman bila
+#   coil3.** dipersempit). (c) DIHAPUS: duplikat keep MusicTodayApp
+#   (§5.8) dan keep **.R$* (§5.10). (d) TIDAK DIUBAH tanpa bukti
+#   usage.txt: keep lebar Media3 (5 package), WorkManager, OkHttp/Okio,
+#   JNA, coroutines — semuanya kandidat penyempitan, tapi penyempitan
+#   buta = risiko runtime; lihat R8-AUDIT-B11.md §3. Usulan worker
+#   B1-B10 TIDAK ditemukan sebagai file di repo (mereka melapor ke
+#   koordinator) — tidak ada usulan eksternal yang diterapkan di sini.
 # - R8 TIDAK BISA memenuhi target APK <= 5 MB sendirian: R8 hanya
 #   mengecilkan dex + resource, TIDAK menyentuh .so native (komponen
 #   terbesar). Target 5 MB dipenuhi lewat strip .so + split per ABI
@@ -219,6 +231,28 @@
 # Decoder/fetcher bawaan Coil di-load lewat ServiceLoader:
 -keep class * implements coil3.decode.Decoder { *; }
 -keep class * implements coil3.fetch.Fetcher { *; }
+# Network fetcher OkHttp (coil-network-okhttp 3.0.4, ditambah commit e819a4b
+# untuk memperbaiki "tidak ada gambar" APK v3): ditemukan Coil LEWAT
+# ServiceLoader, BUKAN lewat referensi kode — file
+# META-INF/services/coil3.util.FetcherServiceLoaderTarget menunjuk ke
+# coil3.network.okhttp.internal.OkHttpNetworkFetcherServiceLoaderTarget,
+# yang memanggil fungsi top-level OkHttpNetworkFetcherFactory() (fasad JVM
+# coil3.network.okhttp.OkHttpNetworkFetcher, @file:JvmName — BUKAN
+# OkHttpNetworkFetcherKt). Terverifikasi dari sources jar Maven Central
+# 3.0.4 (commonMain/coil3/network/okhttp/).
+# Aturan coil3.** di atas SUDAH menahan kedua class ini, jadi dua aturan
+# eksplisit ini adalah sabuk pengaman + dokumentasi: bila keep lebar
+# coil3.** dipersempit suatu hari (415 class / 112 KB kode pre-R8),
+# DUA aturan ini yang WAJIB dipertahankan — tanpanya cover art remote
+# mati DIAM-DIAM di APK R8 (pola yang sama pernah menimpa coil-video:
+# R8 membuang class yang hanya disebut dari resource + file services-nya).
+# Catatan: R8 melewati rewrite ServiceLoader bila tipe service di-keep
+# (ServiceLoaderRewriter.java: "service is kept"), jadi discovery tetap
+# lewat runtime + file META-INF/services — file itu harus selamat sampai
+# APK; audit usage.txt + dex APK R8 berikutnya WAJIB memastikan
+# OkHttpNetworkFetcherServiceLoaderTarget masih ada.
+-keep class coil3.network.okhttp.internal.OkHttpNetworkFetcherServiceLoaderTarget { *; }
+-keep class coil3.network.okhttp.OkHttpNetworkFetcher { *; }
 
 # ---------------------------------------------------------------------
 # 5.7  Compose / Navigation / ViewModel (R15).
@@ -247,27 +281,54 @@
 }
 # Class yang dirujuk dari AndroidManifest (Application, Activity, Service)
 # sudah otomatis di-keep oleh R8 lewat manifest — aturan ini hanya
-# penegas agar tidak ada yang menghapusnya saat "membersihkan" file ini:
+# penegas agar tidak ada yang menghapusnya saat "membersihkan" file ini.
+# MusicTodayApp TIDAK ditulis dua kali: keep-nya sudah ada di §5.3
+# (konteks WorkManager); duplikat di sini dihapus audit B11 2026-12-22.
 -keep class com.musictoday.MainActivity { *; }
--keep class com.musictoday.MusicTodayApp { *; }
 
 # ---------------------------------------------------------------------
 # 5.9  kotlinx.serialization — model data.
-#      STATUS: saat ini TIDAK ADA dependensi kotlinx.serialization di
-#      app/build.gradle.kts (diperiksa 2026-12-21; JSON di-parse di sisi
-#      Rust, Kotlin hanya menerima data class bertipe lewat buffer FFI).
-#      Aturan di bawah ini adalah NO-OP hari ini — ia tidak cocok dengan
-#      class apa pun — dan ditulis agar bila dependensi itu ditambah,
-#      model @Serializable tidak langsung pecah saat R8 aktif. Bila
-#      dependensi ditambah, LENGKAPI daftar package model di sini dan
-#      uji ulang §8.2 A (home/search/lirik) pada APK R8.
+#      STATUS (DIKOREKSI audit B11, 2026-12-22 — klaim lama di bawah ini
+#      SALAH dan sudah diperbaiki): aturan blanket
+#      `-keep class kotlinx.serialization.** { *; }` BUKAN no-op.
+#      BUKTI: APK v3 (build R8) masih memuat 257 deskriptor tipe
+#      kotlinx/serialization/* yang berbeda (135 di internal/, 38 di
+#      descriptors/, 18 di modules/, 14 di encoding/; 0 $$serializer,
+#      0 class json/) — praktis sama dengan 255 class pre-R8 yang diukur
+#      DEX-AUDIT-GILA.md §3 (~56 KB kode). Satu-satunya penahan adalah
+#      aturan blanket ini:
+#      - aplikasi memakai 0 @Serializable dan 0 rute bertipe (grep:
+#        0 `composable<...>`, semua argumen NavType.StringType);
+#      - navigation-compose 2.8.4 classes.jar: 0 referensi ke
+#        kotlinx/serialization; navigation-runtime: 1 class
+#        (NavController, hanya di overload typed navigate<T>() yang
+#        tidak pernah dipanggil); navigation-common: 21 class, semuanya
+#        mesin rute bertipe (androidx.navigation.serialization.*) atau
+#        method typed-route (toRoute<T>, composable<T>) yang tidak
+#        terjangkau dari rute string;
+#      - consumer rules navigation-common TIDAK menahan serialization
+#        (hanya NavArgs + Navigator); consumer rules
+#        kotlinx-serialization-core sendiri semuanya kondisional
+#        `-if @Serializable class **` — inert bila 0 @Serializable.
+#      Jadi: HAPUS blanket keep di bawah (satu-satunya perubahan ukuran
+#      yang terbukti dari audit ini — R8 kini boleh membuang 257 class
+#      mati itu). Aturan TARGETED yang tersisa adalah no-op sejati hari
+#      ini dan perlindungan nyata bila model @Serializable / rute
+#      bertipe ditambah nanti — JANGAN hapus saat "membersihkan".
+#      Bila rute bertipe ditambah suatu hari, uji ulang §8.2 A
+#      (home/search/lirik) pada APK R8; aturan targeted di sini + consumer
+#      rules library sudah menutupnya, blanket keep TIDAK perlu kembali.
 # ---------------------------------------------------------------------
--keepattributes *Annotation*, Signature
--keep class kotlinx.serialization.** { *; }
+# -keep class kotlinx.serialization.** { *; } — DIHAPUS B11 2026-12-22
+#   (alasan di atas). Jangan kembalikan tanpa bukti kebutuhan.
+# -keepclassmembers class kotlinx.serialization.json.** { *; } — DIHAPUS
+#   B11: vacuous, 0 class kotlinx/serialization/json/ di dex (aplikasi
+#   tidak depend ke serialization-json).
+# -keepattributes *Annotation*, Signature — DIHAPUS di sini (duplikat:
+#   sudah ada di §5.0).
 -keepclassmembers class ** {
     @kotlinx.serialization.Serializable <fields>;
 }
--keepclassmembers class kotlinx.serialization.json.** { *; }
 # Serializer hasil generate compiler plugin (nama class berakhiran
 # $$serializer) wajib dipertahankan bersama class @Serializable-nya:
 -keep class **$$serializer { *; }
@@ -282,8 +343,15 @@
 # ---------------------------------------------------------------------
 # Ikon launcher + tema dirujuk dari manifest — R8 mempertahankannya
 # otomatis, tapi kunci eksplisit supaya tidak ada yang terhapus bila
-# suatu hari dirujuk lewat string:
--keep class **.R$* { *; }
+# suatu hari dirujuk lewat string.
+# -keep class **.R$* { *; } — DIHAPUS audit B11 2026-12-22: R8
+#   mempertahankan class R lewat reachability dari kode (komentar lama
+#   di atas mengakuinya sendiri: "R8 mempertahankannya otomatis").
+#   Aturan ini menahan SEMUA class R SEMUA library, termasuk R$styleable
+#   tak terjangkau (DEX-AUDIT: 169 class, ~70 KB stored di classes2.dex
+#   pre-R8, hampir tanpa kode). Tanpa aturan ini R8 boleh membuang yang
+#   tak terjangkau; yang terjangkau tetap dipertahankan. Aman karena
+#   aplikasi tidak memakai getIdentifier() / nama resource string.
 # Bila nanti ada resource yang di-load lewat getIdentifier() / nama
 # string, daftarkan di res/raw/keep.xml — JANGAN tambah -keepresource
 # di sini tanpa bukti kebutuhan (file res/ proyek ini nyaris kosong:
@@ -301,6 +369,8 @@
 # - TIDAK ADA -dontwarn global / -ignorewarnings: error R8 harus
 #   terlihat dan diperbaiki, bukan disembunyikan.
 # - TIDAK ADA -keep class ** { *; }: membatalkan manfaat R8.
-# - kotlinx.serialization (§5.9): aturan ada tapi no-op — dependensinya
-#   belum ada; jangan hapus bagian itu saat "membersihkan", ia pengaman
-#   untuk dependensi yang akan datang.
+# - kotlinx.serialization (§5.9): DIKOREKSI audit B11 2026-12-22 — blanket
+#   keep-nya BUKAN no-op (menahan 257 class mati di APK v3) dan sudah
+#   DIHAPUS; yang tersisa hanya aturan targeted (@Serializable /
+#   $$serializer), no-op sejati hari ini dan pengaman bila model
+#   @Serializable ditambah nanti. Jangan kembalikan blanket keep.

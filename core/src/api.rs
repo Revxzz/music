@@ -308,46 +308,60 @@ impl YtapiClient {
         }
     }
 
-    /// GET with a file cache (home/search/explore/charts/moods only).
-    fn get_cached(&self, key: &str, path: &str) -> Result<serde_json::Value> {
-        self.get_cached_q(key, path, &[])
-    }
-
-    /// Cached GET with query params (per-id / per-params cache keys).
-    fn get_cached_q(
-        &self,
-        key: &str,
-        path: &str,
-        query: &[(&str, &str)],
-    ) -> Result<serde_json::Value> {
-        self.get_cached_q_ttl(key, path, query, CACHE_TTL_SECS)
-    }
-
-    /// Cached GET with an explicit TTL (search uses [`SEARCH_TTL_SECS`],
-    /// everything else uses [`CACHE_TTL_SECS`]).
-    fn get_cached_q_ttl(
+    /// Cached GET that parses the body into `T` via `parse`
+    /// (home/search/explore/charts/album/artist/playlist/moods/mood).
+    ///
+    /// C11 (sapu bug runtime 2026-12-22): dua racun cache yang dulu
+    /// membuat panggilan gagal keras padahal jaringan/server sehat.
+    /// Pertama, entri cache yang isinya bukan JSON valid — `put`
+    /// menulis dengan `fs::write` non-atomik, jadi proses yang mati
+    /// di tengah tulis meninggalkan file terpotong. Dulu
+    /// `serde_json::from_str(&body)?` langsung mengembalikan
+    /// `Error::Json` TANPA mencoba jaringan atau fallback Lokal,
+    /// dan entri racun itu bertahan sampai TTL habis (home 1 jam).
+    /// Kedua, badan respons jaringan yang JSON-nya valid tapi
+    /// bentuknya tidak cocok dengan `T` — dulu badan itu tetap
+    /// di-`put` ke cache SEBELUM pemanggil memvalidasi bentuknya,
+    /// sehingga setiap panggilan berikut gagal di parse sampai TTL
+    /// habis, bahkan setelah server diperbaiki (bentuk API pernah
+    /// berubah, 2026-12-21: audio).
+    /// Kini: entri cache yang gagal di-parse dianggap miss — dihapus
+    /// (`invalidate`) lalu jaringan dicoba; dan ke cache hanya
+    /// disimpan badan yang SUDAH berhasil di-parse. Entri yang valid
+    /// dan segar tetap dilayani dari cache seperti sebelumnya (tes
+    /// `home_second_call_served_from_cache`).
+    fn get_cached_parsed<T>(
         &self,
         key: &str,
         path: &str,
         query: &[(&str, &str)],
         ttl_secs: u64,
-    ) -> Result<serde_json::Value> {
+        parse: impl Fn(&str) -> Result<T>,
+    ) -> Result<T> {
         if let Some(cache) = &self.cache {
             if let Some(body) = cache.get(key, ttl_secs) {
-                return Ok(serde_json::from_str(&body)?);
+                match parse(&body) {
+                    Ok(parsed) => return Ok(parsed),
+                    // Entri racun: hapus lalu jatuh ke jaringan di bawah.
+                    Err(_) => cache.invalidate(key),
+                }
             }
         }
         let value = self.get_json(path, query)?;
+        let raw = value.to_string();
+        let parsed = parse(&raw)?;
         if let Some(cache) = &self.cache {
             // Cache is best-effort: a failed write must not fail the call.
-            let _ = cache.put(key, &value.to_string());
+            // Hanya badan yang lolos parse yang disimpan — badan
+            // berbentuk salah tidak pernah meracuni cache.
+            let _ = cache.put(key, &raw);
         }
-        Ok(value)
+        Ok(parsed)
     }
 
     pub fn home(&self) -> Result<HomeResponse> {
-        match self.get_cached("home", "/api/music/home") {
-            Ok(v) => Ok(serde_json::from_value(v)?),
+        match self.get_cached_parsed("home", "/api/music/home", &[], CACHE_TTL_SECS, parse_home) {
+            Ok(home) => Ok(home),
             Err(e) if self.fallback && fallback_eligible(&e) => match self.local.home() {
                 Ok(home) => {
                     self.mark_fallback();
@@ -360,13 +374,23 @@ impl YtapiClient {
     }
 
     pub fn explore(&self) -> Result<HomeResponse> {
-        let v = self.get_cached("explore", "/api/music/explore")?;
-        Ok(serde_json::from_value(v)?)
+        self.get_cached_parsed(
+            "explore",
+            "/api/music/explore",
+            &[],
+            CACHE_TTL_SECS,
+            parse_home,
+        )
     }
 
     pub fn charts(&self) -> Result<HomeResponse> {
-        let v = self.get_cached("charts", "/api/music/charts")?;
-        Ok(serde_json::from_value(v)?)
+        self.get_cached_parsed(
+            "charts",
+            "/api/music/charts",
+            &[],
+            CACHE_TTL_SECS,
+            parse_home,
+        )
     }
 
     /// Ruling M7: cached with TTL [`SEARCH_TTL_SECS`] (300s), keyed per
@@ -377,8 +401,14 @@ impl YtapiClient {
             query.push(("filter", f));
         }
         let key = format!("search:{}:{}", q, filter.unwrap_or("none"));
-        match self.get_cached_q_ttl(&key, "/api/music/search", &query, SEARCH_TTL_SECS) {
-            Ok(v) => Ok(serde_json::from_value(v)?),
+        match self.get_cached_parsed(
+            &key,
+            "/api/music/search",
+            &query,
+            SEARCH_TTL_SECS,
+            parse_search,
+        ) {
+            Ok(search) => Ok(search),
             Err(e) if self.fallback && fallback_eligible(&e) => {
                 match self.local.search(q, filter) {
                     Ok(search) => {
@@ -435,30 +465,46 @@ impl YtapiClient {
 
     /// `GET /api/music/album?id=...` — cached (album data rarely changes).
     pub fn album(&self, id: &str) -> Result<AlbumDetail> {
-        let v = self.get_cached_q(&format!("album:{id}"), "/api/music/album", &[("id", id)])?;
-        parse_album(&v.to_string())
+        self.get_cached_parsed(
+            &format!("album:{id}"),
+            "/api/music/album",
+            &[("id", id)],
+            CACHE_TTL_SECS,
+            parse_album,
+        )
     }
 
     /// `GET /api/music/artist?id=...` — cached.
     pub fn artist(&self, id: &str) -> Result<ArtistDetail> {
-        let v = self.get_cached_q(&format!("artist:{id}"), "/api/music/artist", &[("id", id)])?;
-        parse_artist(&v.to_string())
+        self.get_cached_parsed(
+            &format!("artist:{id}"),
+            "/api/music/artist",
+            &[("id", id)],
+            CACHE_TTL_SECS,
+            parse_artist,
+        )
     }
 
     /// `GET /api/music/playlist?id=...` — cached.
     pub fn playlist(&self, id: &str) -> Result<PlaylistDetail> {
-        let v = self.get_cached_q(
+        self.get_cached_parsed(
             &format!("playlist:{id}"),
             "/api/music/playlist",
             &[("id", id)],
-        )?;
-        parse_playlist(&v.to_string())
+            CACHE_TTL_SECS,
+            parse_playlist,
+        )
     }
 
     /// `GET /api/music/moods` — cached (static list).
     pub fn moods(&self) -> Result<MoodsResponse> {
-        let v = self.get_cached("moods", "/api/music/moods")?;
-        Ok(serde_json::from_value(v)?)
+        self.get_cached_parsed(
+            "moods",
+            "/api/music/moods",
+            &[],
+            CACHE_TTL_SECS,
+            parse_moods,
+        )
     }
 
     /// `GET /api/music/mood?params=...&browseId=...` — playlists for one
@@ -467,12 +513,13 @@ impl YtapiClient {
     /// Cached per params.
     pub fn mood(&self, params: &str, browse_id: Option<&str>) -> Result<HomeResponse> {
         let browse_id = browse_id.unwrap_or("FEmusic_moods_and_genres_category");
-        let v = self.get_cached_q(
+        self.get_cached_parsed(
             &format!("mood:{params}"),
             "/api/music/mood",
             &[("params", params), ("browseId", browse_id)],
-        )?;
-        Ok(serde_json::from_value(v)?)
+            CACHE_TTL_SECS,
+            parse_mood,
+        )
     }
 
     /// `GET /api/download/v3?id=...&type=audio` — NEVER cached: the

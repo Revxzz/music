@@ -312,3 +312,38 @@ fn detail_missing_key_field_is_an_error_not_a_default() {
             .is_err()
     );
 }
+
+#[test]
+fn parse_audio_rejects_success_false() {
+    // M5 for audio: the real edge sample (invalid video id) must fail
+    // parsing, not produce a stream with empty fields. Previously only
+    // home/search/song pinned the success:false rejection.
+    let err = parse_audio(&sample("edge_audio_invalid")).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid video id"),
+        "error must carry the envelope message, got: {err}"
+    );
+}
+
+#[test]
+fn parse_lyrics_rejects_success_false_id_only() {
+    // Real edge sample: /api/music/lyrics called with id only (no
+    // artist) returns success:false — must be an error, not empty
+    // lyrics. The sample was previously unreferenced by any test.
+    let err = parse_lyrics(&sample("edge_lyrics_id_only")).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("missing required query parameter 'artist'"),
+        "error must name the missing artist param, got: {err}"
+    );
+}
+
+#[test]
+fn parse_download_rejects_success_false() {
+    // M5 for download: same envelope check as the other parsers.
+    let err = parse_download(r#"{"success":false,"error":"boom","status":400}"#).unwrap_err();
+    assert!(
+        err.to_string().contains("boom"),
+        "error must carry the envelope message, got: {err}"
+    );
+}

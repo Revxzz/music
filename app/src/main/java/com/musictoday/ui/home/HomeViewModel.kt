@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.musictoday.data.MusicRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -62,8 +63,63 @@ class HomeViewModel(private val repository: MusicRepository) : ViewModel() {
         load()
     }
 
+    /**
+     * Baca ulang flag fallback dari repository.
+     *
+     * Dipakai [HomeScreen] tiap kali layar masuk komposisi: flag hanya
+     * dibaca di dalam [load], jadi bila fallback aktif saat pengguna di
+     * layar lain (mis. Search) lalu kembali ke Home, banner "Mode
+     * cadangan" tidak tampil sampai Home di-retry — padahal flag di Rust
+     * bersifat sticky dan banner dimaksudkan tampil selama proses hidup
+     * bila sekali saja jalur lokal terpakai.
+     *
+     * Best-effort, tidak pernah melempar ke pemanggil: pembacaan flag
+     * tidak boleh merusak state UI. `repository.isFallbackActive()` pada
+     * implementasi nyata adalah panggilan UniFFI
+     * (`MusicToday.fallbackActive()`) yang bisa melempar bila pointer
+     * native sudah di-dispose / JNA gagal. Sebelum perbaikan ini, lemparan
+     * itu di jalur sukses menurunkan load yang sudah berhasil jadi Error
+     * (data hilang), dan di jalur catch lolos dari `launch` → uncaught di
+     * viewModelScope → crash aplikasi. Bila gagal dibaca, nilai terakhir
+     * dipertahankan.
+     */
+    fun refreshFallbackFlag() {
+        try {
+            _isFallbackActive.value = repository.isFallbackActive()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Pertahankan nilai terakhir; flag gagal dibaca bukan error UI.
+        }
+    }
+
+    /**
+     * Job load yang sedang berjalan, bila ada.
+     *
+     * BUG (audit gelombang perbaikan tes 2026-12-22, lanjutan perbaikan
+     * 07:48 WIB): [load] sebelumnya meluncurkan `viewModelScope.launch`
+     * baru tanpa membatalkan load lama. Dua load yang tumpang tindih
+     * (mis. pengguna mengetuk "Coba lagi" dua kali cepat, atau `retry()`
+     * saat load pertama masih menunggu jaringan) sama-sama menulis
+     * [_uiState]: load lama yang selesai belakangan menimpa hasil load
+     * baru dengan data basi — state akhir tidak mencerminkan request
+     * terakhir — plus request jaringan ganda yang sia-sia. Karena itu
+     * load lama dibatalkan dulu di [load]; pembatalan bersifat kooperatif
+     * dan aman di sini: load yang dibatalkan sedang tersuspensi di
+     * `await()` (satu-satunya titik suspensi di badan load), jadi
+     * CancellationException diteruskan di titik itu dan catch di bawah
+     * melemparnya ulang tanpa pernah menulis state; penulisan state di
+     * luar titik suspensi berjalan atomik di Main sehingga load lama
+     * tidak bisa menyela di tengah penulisan load baru. Anak `async`
+     * ikut dibatalkan sebagai child Job (structured concurrency), dan
+     * CancellationException tidak pernah ditelan — `homeDeferred`
+     * melemparnya ulang di dalam `async`, `loadExtraSections` juga.
+     */
+    private var loadJob: Job? = null
+
     private fun load() {
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             _uiState.value = HomeUiState.Loading
             try {
                 // Fix Pass 3 item 6 (N8 lanjutan): home + explore + charts
@@ -102,7 +158,10 @@ class HomeViewModel(private val repository: MusicRepository) : ViewModel() {
                 // Baca flag fallback setiap kali muat — termasuk saat
                 // respons error (success=false) maupun saat home() melempar,
                 // karena fallback bisa sudah aktif dari request sebelumnya.
-                _isFallbackActive.value = repository.isFallbackActive()
+                // Best-effort via refreshFallbackFlag(): lemparan dari
+                // pembacaan flag tidak boleh menurunkan load sukses jadi
+                // Error (lihat dok fungsi itu).
+                refreshFallbackFlag()
                 // Bentuk error API (docs/API-CONTRACT.md §2): success=false.
                 // Tanpa cek ini, respons error dengan sections kosong akan
                 // tampil sebagai Empty (diam, tanpa tombol coba lagi).
@@ -126,7 +185,9 @@ class HomeViewModel(private val repository: MusicRepository) : ViewModel() {
                 // Pembatalan coroutine bukan error: jangan diubah jadi Error.
                 throw e
             } catch (e: Exception) {
-                _isFallbackActive.value = repository.isFallbackActive()
+                // Best-effort: lemparan dari pembacaan flag tidak boleh
+                // lolos dari launch (→ crash) saat menangani error load.
+                refreshFallbackFlag()
                 _uiState.value = HomeUiState.Error(
                     "Gagal memuat Beranda. Periksa koneksi internet, lalu coba lagi.",
                 )

@@ -26,8 +26,11 @@ import uniffi.musictoday_core.Thumbnail
  * "Song mixes" berisi lagu "Negoro Angin" (Denny Caknan).
  * FakeMusicRepository didefinisikan di dalam file ini saja (pribadi).
  *
- * CATATAN: tes ini BELUM dieksekusi — Gradle di VM ini butuh approval
- * user yang belum ada, jadi `./gradlew test` belum bisa dijalankan.
+ * CATATAN: tes ini dieksekusi di CI GitHub Actions (Gradle rusak di VM
+ * Muse, jadi kompilasi/eksekusi lokal tidak bisa membuktikan apa-apa).
+ * CI run 50933865595 mengeksekusi file ini: 5 tes error-path gagal
+ * karena exception dari blok `async` membatalkan Job induk — diperbaiki
+ * 07:48 WIB dengan Result + getOrThrow (lihat HomeViewModel.kt).
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class HomeViewModelTest {
@@ -71,15 +74,22 @@ class HomeViewModelTest {
     ) : MusicRepository by NoopRepository {
         var homeCalls = 0
         private var gate: kotlinx.coroutines.CompletableDeferred<HomeResponse>? = null
+        private val gates = mutableListOf<kotlinx.coroutines.CompletableDeferred<HomeResponse>>()
 
         override suspend fun home(): HomeResponse {
             homeCalls++
             gate = kotlinx.coroutines.CompletableDeferred()
+            gates += gate!!
             return gate!!.await()
         }
 
         fun release() {
             gate?.complete(response)
+        }
+
+        /** Lepas gate dari panggilan home() pertama — untuk menguji load basi. */
+        fun releaseFirst() {
+            gates.firstOrNull()?.complete(response)
         }
     }
 
@@ -173,6 +183,38 @@ class HomeViewModelTest {
         assertEquals("Song mixes", sections[0].title)
         assertEquals("Negoro Angin", sections[1].items[0].title)
         assertEquals(1, fake.homeCalls)
+    }
+
+    @Test
+    fun `retry saat load pertama masih berjalan membatalkan load lama`() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        val fake = GatedFakeMusicRepository(sampleHome())
+        val viewModel = HomeViewModel(fake)
+
+        // Load pertama masih menunggu jaringan.
+        assertEquals(HomeUiState.Loading, viewModel.uiState.value)
+        assertEquals(1, fake.homeCalls)
+
+        // Retry memulai load kedua; load pertama harus dibatalkan.
+        viewModel.retry()
+        advanceUntilIdle()
+        assertEquals(HomeUiState.Loading, viewModel.uiState.value)
+        assertEquals(2, fake.homeCalls)
+
+        // Gate pertama dilepas belakangan: hasil load lama yang sudah
+        // dibatalkan tidak boleh menimpa state (tanpa pembatalan, state
+        // di sini sudah menjadi Success basi).
+        fake.releaseFirst()
+        advanceUntilIdle()
+        assertEquals(HomeUiState.Loading, viewModel.uiState.value)
+
+        // Hanya load kedua yang menentukan state akhir.
+        fake.release()
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertTrue(state is HomeUiState.Success)
+        assertEquals(3, (state as HomeUiState.Success).sections.size)
     }
 
     @Test
@@ -308,9 +350,6 @@ class HomeViewModelTest {
     }
 
     // --- Mode cadangan (Task 8) ---
-    // CATATAN: tes-tes di bawah ini BELUM TERVERIFIKASI — Gradle di VM ini
-    // butuh approval user yang belum ada, jadi `./gradlew test` belum bisa
-    // dijalankan. Ditulis mengikuti pola tes lain di file ini.
 
     @Test
     fun `fallback aktif terekspos di state saat home berhasil`() = runTest {
@@ -365,9 +404,6 @@ class HomeViewModelTest {
     }
 
     // --- Explore & Charts (Fix Pass 3 item 6, N8 lanjutan) ---
-    // CATATAN: tes-tes di bawah ini BELUM TERVERIFIKASI — Gradle di VM ini
-    // butuh approval user yang belum ada, jadi `./gradlew test` belum bisa
-    // dijalankan. Ditulis mengikuti pola tes lain di file ini.
 
     private fun sampleExplore() = HomeResponse(
         success = true,

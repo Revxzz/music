@@ -1,5 +1,7 @@
 package com.musictoday.ui.detail
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -48,13 +51,32 @@ fun AlbumScreen(
         when (val s = state) {
             is AlbumUiState.Loading -> LoadingState("Memuat album…")
             is AlbumUiState.Error -> ErrorState(s.message, onRetry = { viewModel.retry() })
-            is AlbumUiState.Empty -> EmptyState("Album ini belum berisi lagu.")
+            // BUG-SWEEP-C7: EmptyState bersama tidak punya tombol muat
+            // ulang — pengguna terjebak di layar kosong tanpa jalan
+            // kembali kecuali tombol back. Album bisa kosong sesaat
+            // (API mengembalikan daftar track kosong), jadi tampilkan
+            // tombol "Coba lagi" yang memanggil retry().
+            is AlbumUiState.Empty -> AlbumEmptyState(
+                message = "Album ini belum berisi lagu.",
+                onRetry = { viewModel.retry() },
+            )
             is AlbumUiState.Success -> {
                 val album = s.album
                 // F3: antrean = semua track album, urutan tampil.
                 // FR3-12 B5: pakai songQueueTracks (filter isSongItem) —
                 // item non-lagu (mis. video) tidak boleh masuk antrean.
                 val tracks = songQueueTracks(album.tracks)
+                // BUG-SWEEP-C7: album berisi track tapi NOL lagu yang bisa
+                // diputar (semua item non-lagu) sebelumnya menampilkan
+                // header + "Daftar lagu" tanpa satu pun baris dan tanpa
+                // penjelasan — daftar mati yang tidak bisa diputar maupun
+                // dimuat ulang. Perlakukan seperti Empty.
+                if (tracks.isEmpty()) {
+                    AlbumEmptyState(
+                        message = "Album ini belum berisi lagu yang bisa diputar.",
+                        onRetry = { viewModel.retry() },
+                    )
+                } else {
                 LazyColumn(Modifier.fillMaxSize()) {
                     item {
                         Row(
@@ -73,14 +95,33 @@ fun AlbumScreen(
                                     error = ColorPainter(MaterialTheme.colorScheme.surfaceVariant),
                                     modifier = Modifier.size(120.dp),
                                 )
+                            } else {
+                                // BUG-SWEEP-C7: tanpa cover, sebelumnya
+                                // tidak ada kotak sama sekali — kolom judul
+                                // bergeser ke tepi kiri dan header terlihat
+                                // berbeda dari album ber-cover. Cadangkan
+                                // kotak 120dp sewarna placeholder (pola
+                                // MusicItemRow yang mencadangkan Spacer
+                                // 48dp bila thumb null).
+                                Box(
+                                    modifier = Modifier
+                                        .size(120.dp)
+                                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                                )
                             }
                             Column(Modifier.padding(start = 16.dp)) {
                                 Text(album.title, style = MaterialTheme.typography.headlineSmall)
-                                Text(
-                                    album.artists.joinToString(", "),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                // BUG-SWEEP-C7: artists kosong sebelumnya
+                                // merender Text("") — baris kosong di
+                                // header. Sembunyikan bila tidak ada nama.
+                                val artistText = album.artists.joinToString(", ")
+                                if (artistText.isNotBlank()) {
+                                    Text(
+                                        artistText,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                                 val meta = buildList {
                                     album.year?.let { add(it.toString()) }
                                     add("${album.trackCount} lagu")
@@ -133,7 +174,27 @@ fun AlbumScreen(
                         )
                     }
                 }
+                }
             }
+        }
+    }
+}
+
+/**
+ * Status kosong khusus album (BUG-SWEEP-C7): pesan + tombol muat ulang.
+ * Sengaja lokal di file ini, bukan mengubah [EmptyState] bersama di
+ * ArtistScreen.kt (dipakai Artist/Playlist/Moods — di luar modul ini).
+ */
+@Composable
+private fun AlbumEmptyState(message: String, onRetry: () -> Unit) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(24.dp),
+        ) {
+            Text(message, style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = onRetry) { Text("Coba lagi") }
         }
     }
 }

@@ -46,20 +46,30 @@ import uniffi.musictoday_core.SongStream
  * sampai PlayerViewModel diimplementasi. Fake didefinisikan di file ini
  * saja, tidak ada file fake bersama.
  *
- * BELUM DIEKSEKUSI: Gradle di VM ini butuh approval user yang belum ada,
- * jadi `./gradlew test` belum bisa dijalankan. Tes ditulis, belum terbukti
- * lolos. Berlaku juga untuk tes I2 + N3 di bawah (antrean/shuffle/repeat
- * dan jalur error bersama).
+ * BELUM DIEKSEKUSI di VM ini: Gradle tidak bisa jalan di VM ini
+ * (socket Java→Java di loopback rusak; daemon Gradle sehat tapi pesan
+ * Build tak pernah sampai — temuan 2026-12-21). Satu-satunya pembuktian
+ * adalah CI GitHub Actions; semua tes di file ini belum terbukti lolos
+ * sampai CI hijau. Berlaku juga untuk tes I2 + N3 di bawah
+ * (antrean/shuffle/repeat dan jalur error bersama).
+ *
+ * Semua tes memakai [runVmTest], bukan [runTest] langsung — lihat KDoc-nya.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlayerViewModelTest {
 
-    // VM terakhir yang dibuat factory — dibatalkan di tearDown supaya
-    // pengamat posisi PlayerViewModel (while(true) + delay(500) di
-    // viewModelScope, benar untuk produksi) tidak membuat runTest
-    // menggantung: selama watcher hidup, TestScheduler tak pernah idle.
-    // Lihat CI run 50933865595: log berhenti setelah LibraryViewModelTest
-    // tanpa baris baru >3 menit.
+    // VM terakhir yang dibuat factory. Scope-nya DIBATALKAN di dalam
+    // badan tes (lihat [runVmTest]) — bukan hanya di tearDown: pengamat
+    // posisi PlayerViewModel (while(true) + delay(500) di viewModelScope,
+    // benar untuk produksi) menjadwalkan delay baru tanpa henti di
+    // TestScheduler yang sama, dan runTest 1.9.0 memanggil
+    // testScheduler.advanceUntilIdleOr { false } SETELAH badan tes
+    // selesai — jadi selama watcher hidup, runTest tidak pernah kembali
+    // dan tearDown tidak pernah jalan. Patch 65b5f11 yang hanya
+    // membatalkan di tearDown TIDAK menyembuhkan hang ini (CI run
+    // 50933865595: log berhenti setelah LibraryViewModelTest tanpa baris
+    // baru >3 menit); pembatalan harus terjadi sebelum badan tes selesai.
+    // Tiap tes di file ini hanya membuat SATU VM, jadi satu slot cukup.
     private var activeVm: PlayerViewModel? = null
 
     /** Fake MusicRepository: audio() dari map id -> SongStream, atau throw. */
@@ -217,6 +227,33 @@ class PlayerViewModelTest {
         Dispatchers.resetMain()
     }
 
+    /**
+     * Pengganti [runTest] untuk semua tes di file ini.
+     *
+     * Setelah badan tes selesai, runTest 1.9.0 menjalankan
+     * `testScheduler.advanceUntilIdleOr { false }` (TestBuilders.kt) —
+     * tanpa timeout — sebelum @After/tearDown sempat jalan. Pengamat
+     * posisi PlayerViewModel (while(true) + delay(500), benar untuk
+     * produksi, loop TIDAK diubah) menjadwalkan delay baru tanpa henti
+     * di scheduler yang sama selama auto-advance aktif (autoplay /
+     * playQueue tanpa playbackEnded), jadi scheduler tak pernah idle
+     * dan runTest menggantung selamanya — persis gejala CI run
+     * 50933865595. `finally` di sini membatalkan viewModelScope VM
+     * SEBELUM badan tes selesai (setelah semua assert), sehingga
+     * delay watcher tercabut dari scheduler dan cleanup runTest bisa
+     * kembali. Pembatalan juga jalan bila badan tes gagal (assert
+     * melempar) — error asli tetap diteruskan, tidak ditelan.
+     * tearDown tetap membatalkan sebagai jaring pengaman.
+     */
+    private fun runVmTest(body: suspend TestScope.() -> Unit) = runTest {
+        try {
+            body()
+        } finally {
+            activeVm?.viewModelScope?.cancel()
+            activeVm = null
+        }
+    }
+
     /** Buat ViewModel dengan Main + IO test dispatcher agar coroutine jalan sinkron. */
     private fun TestScope.newViewModel(
         repo: FakeMusicRepository,
@@ -267,7 +304,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun memuatMenampilkanJudulArtisDanDurasiDariAudio() = runTest {
+    fun memuatMenampilkanJudulArtisDanDurasiDariAudio() = runVmTest {
         val repo = FakeMusicRepository(
             audioById = mapOf("song-1" to songStream("song-1", "Negoro Angin", "Denny Caknan")),
         )
@@ -285,7 +322,38 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun memuatGagalMenampilkanPesanErrorIndonesiaBukanCrash() = runTest {
+    fun currentSongForDownload_mengembalikanMetadataLaguSaatIni() = runVmTest {
+        // C5-1: tombol "Unduh" memakai ini untuk DownloadWorker.enqueue —
+        // metadata harus lengkap (judul/artis/durasi/cover) supaya worker
+        // bisa memastikan baris `songs` ada sebelum markDownloaded (I9).
+        val repo = FakeMusicRepository(
+            audioById = mapOf("song-1" to songStream("song-1", "Negoro Angin", "Denny Caknan")),
+        )
+        val playerRepo = PlayerRepository(FakeAudioSource(streamInfo("song-1")), FakePlayer(), FakeScheduler())
+        val vm = newViewModel(repo, playerRepo, coverUrl = "https://example.com/cover.jpg")
+
+        val song = vm.currentSongForDownload()
+
+        assertNotNull(song)
+        assertEquals("song-1", song?.id)
+        assertEquals("Negoro Angin", song?.title)
+        assertEquals("Denny Caknan", song?.artistName)
+        assertEquals(313, song?.durationSeconds)
+        assertEquals("https://example.com/cover.jpg", song?.thumbnailUrl)
+    }
+
+    @Test
+    fun currentSongForDownload_nullBilaBelumAdaLagu() = runVmTest {
+        // C5-1: songId kosong → null (tombol Unduh juga dinonaktifkan).
+        val repo = FakeMusicRepository(audioError = RuntimeException("API mati"))
+        val playerRepo = PlayerRepository(FakeAudioSource(streamInfo("song-1")), FakePlayer(), FakeScheduler())
+        val vm = newViewModel(repo, playerRepo, songId = "")
+
+        assertNull(vm.currentSongForDownload())
+    }
+
+    @Test
+    fun memuatGagalMenampilkanPesanErrorIndonesiaBukanCrash() = runVmTest {
         val repo = FakeMusicRepository(audioError = RuntimeException("API mati"))
         val playerRepo = PlayerRepository(FakeAudioSource(streamInfo("song-1")), FakePlayer(), FakeScheduler())
 
@@ -299,7 +367,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun togglePlayPauseMemanggilPlayerPlayLaluPause() = runTest {
+    fun togglePlayPauseMemanggilPlayerPlayLaluPause() = runVmTest {
         val repo = FakeMusicRepository(
             audioById = mapOf("song-1" to songStream("song-1", "Negoro Angin", "Denny Caknan")),
         )
@@ -318,7 +386,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun nextMemanggilPlayerNextDanMemuatLaguBerikutnya() = runTest {
+    fun nextMemanggilPlayerNextDanMemuatLaguBerikutnya() = runVmTest {
         val repo = FakeMusicRepository(
             audioById = mapOf(
                 "song-1" to songStream("song-1", "Lagu Satu", "Artis A"),
@@ -326,8 +394,12 @@ class PlayerViewModelTest {
             ),
         )
         val player = FakePlayer()
+        // MapAudioSource, bukan FakeAudioSource antrean: getAudio("song-2")
+        // harus mengembalikan stream song-2 — antrean FakeAudioSource
+        // mengembalikan stream pertama apa pun id-nya, jadi next() akan
+        // memutar URL lagu yang salah (laten: URL tidak di-assert di sini).
         val playerRepo = PlayerRepository(
-            FakeAudioSource(streamInfo("song-1"), streamInfo("song-2")),
+            MapAudioSource(),
             player,
             FakeScheduler(),
         )
@@ -344,7 +416,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun sleepTimerMemanggilRepositoryDenganDelayYangBenar() = runTest {
+    fun sleepTimerMemanggilRepositoryDenganDelayYangBenar() = runVmTest {
         val repo = FakeMusicRepository(
             audioById = mapOf("song-1" to songStream("song-1", "Negoro Angin", "Denny Caknan")),
         )
@@ -359,7 +431,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun sleepTimerHabisMenjedaPlaybackDanSleepTimerNolMembatalkan() = runTest {
+    fun sleepTimerHabisMenjedaPlaybackDanSleepTimerNolMembatalkan() = runVmTest {
         val repo = FakeMusicRepository(
             audioById = mapOf("song-1" to songStream("song-1", "Negoro Angin", "Denny Caknan")),
         )
@@ -385,7 +457,7 @@ class PlayerViewModelTest {
     // ---- Tambahan agen #8 (UI Player/Lyrics): cover, judul/artis, previous ----
 
     @Test
-    fun coverUrlNullTidakMembuatLayarCrashDanJudulTetapTampil() = runTest {
+    fun coverUrlNullTidakMembuatLayarCrashDanJudulTetapTampil() = runVmTest {
         val repo = FakeMusicRepository(
             audioById = mapOf("song-1" to songStream("song-1", "Negoro Angin", "Denny Caknan")),
         )
@@ -402,7 +474,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun coverUrlKosongDinormalisasiJadiNull() = runTest {
+    fun coverUrlKosongDinormalisasiJadiNull() = runVmTest {
         val repo = FakeMusicRepository(
             audioById = mapOf("song-1" to songStream("song-1", "Negoro Angin", "Denny Caknan")),
         )
@@ -415,7 +487,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun coverUrlTerisiDipertahankan() = runTest {
+    fun coverUrlTerisiDipertahankan() = runVmTest {
         val repo = FakeMusicRepository(
             audioById = mapOf("song-1" to songStream("song-1", "Negoro Angin", "Denny Caknan")),
         )
@@ -427,7 +499,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun judulDanArtisKosongDariApiDigantiTeksPengganti() = runTest {
+    fun judulDanArtisKosongDariApiDigantiTeksPengganti() = runVmTest {
         val repo = FakeMusicRepository(
             audioById = mapOf("song-1" to songStream("song-1", "", "  ")),
         )
@@ -443,7 +515,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun previousMemanggilPlayerNextDanMemuatLaguSebelumnya() = runTest {
+    fun previousMemanggilPlayerNextDanMemuatLaguSebelumnya() = runVmTest {
         val repo = FakeMusicRepository(
             audioById = mapOf(
                 "song-1" to songStream("song-1", "Lagu Satu", "Artis A"),
@@ -451,8 +523,10 @@ class PlayerViewModelTest {
             ),
         )
         val player = FakePlayer()
+        // MapAudioSource, bukan FakeAudioSource antrean — lihat komentar
+        // yang sama di nextMemanggilPlayerNextDanMemuatLaguBerikutnya.
         val playerRepo = PlayerRepository(
-            FakeAudioSource(streamInfo("song-1"), streamInfo("song-0")),
+            MapAudioSource(),
             player,
             FakeScheduler(),
         )
@@ -469,7 +543,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun togglePlayPauseGagalMenampilkanErrorBukanCrash() = runTest {
+    fun togglePlayPauseGagalMenampilkanErrorBukanCrash() = runVmTest {
         val repo = FakeMusicRepository(
             audioById = mapOf("song-1" to songStream("song-1", "Negoro Angin", "Denny Caknan")),
         )
@@ -486,7 +560,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun sleepTimerNegatifMembatalkanTanpaMenjadwalkan() = runTest {
+    fun sleepTimerNegatifMembatalkanTanpaMenjadwalkan() = runVmTest {
         val repo = FakeMusicRepository(
             audioById = mapOf("song-1" to songStream("song-1", "Negoro Angin", "Denny Caknan")),
         )
@@ -501,7 +575,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun nextGagalMenampilkanErrorDanIsPlayingJadiFalseBukanCrash() = runTest {
+    fun nextGagalMenampilkanErrorDanIsPlayingJadiFalseBukanCrash() = runVmTest {
         val repo = FakeMusicRepository(
             audioById = mapOf(
                 "song-1" to songStream("song-1", "Lagu Satu", "Artis A"),
@@ -554,7 +628,7 @@ class PlayerViewModelTest {
     ): PlayerViewModel = newViewModel(threeSongRepo(), playerRepo, songId = songId)
 
     @Test
-    fun setQueueMemuatLaguAwalAntrean() = runTest {
+    fun setQueueMemuatLaguAwalAntrean() = runVmTest {
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newQueueViewModel(playerRepo)
 
@@ -568,7 +642,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun nextTanpaArgumenMajuDalamAntreanDanMemuatInfoLagu() = runTest {
+    fun nextTanpaArgumenMajuDalamAntreanDanMemuatInfoLagu() = runVmTest {
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newQueueViewModel(playerRepo)
 
@@ -587,7 +661,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun nextTanpaArgumenDiUjungAntreanRepeatOffMenghentikanPlayback() = runTest {
+    fun nextTanpaArgumenDiUjungAntreanRepeatOffMenghentikanPlayback() = runVmTest {
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newQueueViewModel(playerRepo)
 
@@ -602,7 +676,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun previousTanpaArgumenMundurDalamAntrean() = runTest {
+    fun previousTanpaArgumenMundurDalamAntrean() = runVmTest {
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newQueueViewModel(playerRepo)
 
@@ -616,7 +690,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun toggleShuffleMengubahStateUi() = runTest {
+    fun toggleShuffleMengubahStateUi() = runVmTest {
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newQueueViewModel(playerRepo)
 
@@ -628,7 +702,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun toggleRepeatModeBersiklusOffAllOneOff() = runTest {
+    fun toggleRepeatModeBersiklusOffAllOneOff() = runVmTest {
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newQueueViewModel(playerRepo)
 
@@ -642,7 +716,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun nextTanpaArgumenDenganRepeatAllKembaliKeAwal() = runTest {
+    fun nextTanpaArgumenDenganRepeatAllKembaliKeAwal() = runVmTest {
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newQueueViewModel(playerRepo)
 
@@ -657,7 +731,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun playbackErrorDariLuarJalurVm_tampilDiUiState() = runTest {
+    fun playbackErrorDariLuarJalurVm_tampilDiUiState() = runVmTest {
         // I2: kegagalan yang terjadi DI LUAR togglePlayPause ViewModel
         // (mis. PlaybackService di background) tetap sampai ke user lewat
         // playbackError yang diamati ViewModel.
@@ -679,7 +753,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun togglePlayPauseGagal_menampilkanPesanDariJalurErrorRepository() = runTest {
+    fun togglePlayPauseGagal_menampilkanPesanDariJalurErrorRepository() = runVmTest {
         // I2: pesan error yang tampil berasal dari repository (Indonesia,
         // tanpa stack trace), bukan pesan generik ViewModel semata.
         val repo = FakeMusicRepository(
@@ -716,7 +790,7 @@ class PlayerViewModelTest {
     // ---- F3: next()/previous() dengan antrean kosong ----
 
     @Test
-    fun nextTanpaArgumenDenganAntreanKosongTidakMengubahIsPlaying() = runTest {
+    fun nextTanpaArgumenDenganAntreanKosongTidakMengubahIsPlaying() = runVmTest {
         // F3 (regresi FINAL-REVIEW-2): dulu next() di antrean kosong
         // membalik isPlaying jadi false padahal audio masih jalan.
         val player = FakePlayer()
@@ -736,7 +810,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun previousTanpaArgumenDenganAntreanKosongTidakMengubahState() = runTest {
+    fun previousTanpaArgumenDenganAntreanKosongTidakMengubahState() = runVmTest {
         val player = FakePlayer()
         val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
         val vm = newViewModel(threeSongRepo(), playerRepo)
@@ -751,7 +825,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun nextTanpaArgumenDiUjungAntreanBenarBenarMenghentikanPlayback() = runTest {
+    fun nextTanpaArgumenDiUjungAntreanBenarBenarMenghentikanPlayback() = runVmTest {
         // Pembeda F3: null karena UJUNG antrean (bukan antrean kosong) —
         // repository sudah stop, jadi isPlaying false DAN stop dipanggil.
         val player = FakePlayer()
@@ -772,7 +846,7 @@ class PlayerViewModelTest {
     // ---- UX-07: autoplay saat tap + lagu berikutnya otomatis ----
 
     @Test
-    fun autoplayMemutarOtomatisSetelahLoadTanpaMenekanPutar() = runTest {
+    fun autoplayMemutarOtomatisSetelahLoadTanpaMenekanPutar() = runVmTest {
         val player = FakePlayer()
         val audioSource = MapAudioSource()
         val playerRepo = PlayerRepository(audioSource, player, FakeScheduler())
@@ -784,7 +858,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun autoplayTidakMemutarUlangLaguYangSedangBerjalan() = runTest {
+    fun autoplayTidakMemutarUlangLaguYangSedangBerjalan() = runVmTest {
         // Dibuka dari MiniPlayer saat lagu jalan: jangan putar ulang dari awal.
         val player = FakePlayer()
         val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
@@ -799,7 +873,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun playQueueMengisiAntreanDanLangsungMemutar() = runTest {
+    fun playQueueMengisiAntreanDanLangsungMemutar() = runVmTest {
         val repo = threeSongRepo()
         val player = FakePlayer()
         val audioSource = MapAudioSource()
@@ -824,7 +898,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun playQueueDenganStartIndexMemutarLaguYangDitap() = runTest {
+    fun playQueueDenganStartIndexMemutarLaguYangDitap() = runVmTest {
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newViewModel(threeSongRepo(), playerRepo)
 
@@ -837,7 +911,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun playQueueKosongTidakMelakukanApaApa() = runTest {
+    fun playQueueKosongTidakMelakukanApaApa() = runVmTest {
         val player = FakePlayer()
         val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
         val vm = newViewModel(threeSongRepo(), playerRepo)
@@ -850,7 +924,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun onSongFinishedMajuKeLaguBerikutnyaDalamAntrean() = runTest {
+    fun onSongFinishedMajuKeLaguBerikutnyaDalamAntrean() = runVmTest {
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newViewModel(threeSongRepo(), playerRepo)
 
@@ -865,7 +939,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun onSongFinishedDiLaguTerakhirMenghentikanPlayback() = runTest {
+    fun onSongFinishedDiLaguTerakhirMenghentikanPlayback() = runVmTest {
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newViewModel(threeSongRepo(), playerRepo)
 
@@ -877,7 +951,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun onSongFinishedSaatDijedaTidakMaju() = runTest {
+    fun onSongFinishedSaatDijedaTidakMaju() = runVmTest {
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newViewModel(threeSongRepo(), playerRepo)
 
@@ -906,7 +980,7 @@ class PlayerViewModelTest {
     private fun endedFlow() = MutableSharedFlow<String>(extraBufferCapacity = 1)
 
     @Test
-    fun endedFlowMajuKeLaguBerikutnyaDalamAntrean() = runTest {
+    fun endedFlowMajuKeLaguBerikutnyaDalamAntrean() = runVmTest {
         val ended = endedFlow()
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newViewModel(threeSongRepo(), playerRepo, playbackEnded = ended)
@@ -922,7 +996,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun endedFlowGandaHanyaMajuSatuLagu() = runTest {
+    fun endedFlowGandaHanyaMajuSatuLagu() = runVmTest {
         // (b) STATE_ENDED terkirim dua kali — baik berurutan cepat maupun
         // sesudah advance selesai (event basi) — hanya maju SATU lagu.
         val ended = endedFlow()
@@ -943,7 +1017,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun endedFlowDiLaguTerakhirMenghentikanPlayback() = runTest {
+    fun endedFlowDiLaguTerakhirMenghentikanPlayback() = runVmTest {
         val ended = endedFlow()
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newViewModel(threeSongRepo(), playerRepo, playbackEnded = ended)
@@ -957,7 +1031,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun endedFlowSaatDijedaTidakMaju() = runTest {
+    fun endedFlowSaatDijedaTidakMaju() = runVmTest {
         val ended = endedFlow()
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newViewModel(threeSongRepo(), playerRepo, playbackEnded = ended)
@@ -973,7 +1047,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun endedFlowTidakAktifTanpaAutoplay() = runTest {
+    fun endedFlowTidakAktifTanpaAutoplay() = runVmTest {
         // Kontrak lama dipertahankan: sesi tanpa autoplay/playQueue tidak
         // auto-advance — sinyal ended diabaikan.
         val ended = endedFlow()
@@ -990,7 +1064,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun endedFlowBasiSetelahGantiLaguManualDiabaikan() = runTest {
+    fun endedFlowBasiSetelahGantiLaguManualDiabaikan() = runVmTest {
         // Event untuk lagu lama yang datang SESUDAH user pindah manual
         // tidak boleh memajukan lagu yang baru.
         val ended = endedFlow()
@@ -1016,7 +1090,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun endedFlowDenganRepeatOneMemutarUlangLaguYangSama() = runTest {
+    fun endedFlowDenganRepeatOneMemutarUlangLaguYangSama() = runVmTest {
         val ended = endedFlow()
         val player = FakePlayer()
         val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
@@ -1042,7 +1116,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun endedFlowDenganRepeatAllKembaliKeAwalAntrean() = runTest {
+    fun endedFlowDenganRepeatAllKembaliKeAwalAntrean() = runVmTest {
         val ended = endedFlow()
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newViewModel(threeSongRepo(), playerRepo, playbackEnded = ended)
@@ -1059,7 +1133,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun posisiMencapaiDurasiMemajukanLaguBerikutnya() = runTest {
+    fun posisiMencapaiDurasiMemajukanLaguBerikutnya() = runVmTest {
         // Pengamat posisi fallback (tanpa Flow STATE_ENDED): posisi nyata
         // ExoPlayer mencapai durasi lagu (2 detik) -> maju otomatis.
         val player = FakePlayer()
@@ -1078,7 +1152,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun posisiDiamSaatBufferingTidakMemajukanLagu() = runTest {
+    fun posisiDiamSaatBufferingTidakMemajukanLagu() = runVmTest {
         // Inti perbaikan timer lama: waktu dinding lewat durasi lagu
         // (10 detik > 2 detik) TAPI posisi ExoPlayer diam (buffering) ->
         // lagu TIDAK maju. Timer lama akan memajukan di sini.
@@ -1098,7 +1172,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun pengamatPosisiMatiBilaFlowEndedDipasok() = runTest {
+    fun pengamatPosisiMatiBilaFlowEndedDipasok() = runVmTest {
         // Bila sinyal listener dipasok, pengamat posisi TIDAK jalan:
         // posisi di ujung durasi saja tidak memajukan — hanya emit Flow.
         val ended = endedFlow()
@@ -1123,7 +1197,7 @@ class PlayerViewModelTest {
     // ---- N9: satu pemutaran = satu audio() ----
 
     @Test
-    fun konstruktorDenganAntreanAwalTidakMemanggilAudioUntukMetadata() = runTest {
+    fun konstruktorDenganAntreanAwalTidakMemanggilAudioUntukMetadata() = runVmTest {
         // Jalur NavGraph: factory menerima antrean + autoplay.
         val repo = threeSongRepo()
         val player = FakePlayer()
@@ -1146,7 +1220,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun loadUlangLaguYangSamaMemakaiCacheMetadataBukanAudioLagi() = runTest {
+    fun loadUlangLaguYangSamaMemakaiCacheMetadataBukanAudioLagi() = runVmTest {
         val repo = threeSongRepo()
         val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
         val vm = newViewModel(repo, playerRepo)
@@ -1159,7 +1233,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun tanpaMetadataLoadTetapMemakaiAudioUntukJudul() = runTest {
+    fun tanpaMetadataLoadTetapMemakaiAudioUntukJudul() = runVmTest {
         // N9 (Fix Pass 3 item 2, diperbarui Fix Pass 4 item 1): buka
         // player langsung tanpa metadata daftar — load() memanggil
         // audio() SATU kali untuk judul/artis, dan stream hasil panggilan
@@ -1192,7 +1266,7 @@ class PlayerViewModelTest {
     // belum bisa dijalankan di VM ini.
 
     @Test
-    fun nextTanpaArgumenDenganTrackMetaMiss_hanyaSatuPanggilanAudio() = runTest {
+    fun nextTanpaArgumenDenganTrackMetaMiss_hanyaSatuPanggilanAudio() = runVmTest {
         // Residu N9: antrean diisi lewat setQueue(ids) TANPA metadata
         // daftar (trackMeta kosong) — tiap lagu berikut sebelumnya
         // memanggil audio() 2x (play + load). Dengan peekNextId +
@@ -1226,7 +1300,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun previousTanpaArgumenDenganTrackMetaMiss_hanyaSatuPanggilanAudio() = runTest {
+    fun previousTanpaArgumenDenganTrackMetaMiss_hanyaSatuPanggilanAudio() = runVmTest {
         // Jalur mundur punya residu yang sama: previous() memutar dulu
         // lalu load() memanggil audio() lagi bila metadata miss.
         val repo = threeSongRepo()
@@ -1249,7 +1323,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun nextTanpaArgumenDenganTrackMetaAda_tetapSatuPanggilanAudio() = runTest {
+    fun nextTanpaArgumenDenganTrackMetaAda_tetapSatuPanggilanAudio() = runVmTest {
         // Metadata sudah diketahui (playQueue dari daftar): tidak ada
         // prefetch repository.audio(); satu-satunya audio() adalah
         // getAudio di dalam player.next(id) — total tetap 1x.
@@ -1273,7 +1347,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun onSongFinishedDenganTrackMetaMiss_hanyaSatuPanggilanAudio() = runTest {
+    fun onSongFinishedDenganTrackMetaMiss_hanyaSatuPanggilanAudio() = runVmTest {
         // Auto-advance (lagu selesai) memakai advance() yang sama —
         // residu 2x juga harus hilang di jalur ini.
         val repo = threeSongRepo()
@@ -1295,7 +1369,7 @@ class PlayerViewModelTest {
     }
 
     @Test
-    fun nextTanpaArgumenPrefetchGagal_jatuhKeJalurLamaDanLaguTetapJalan() = runTest {
+    fun nextTanpaArgumenPrefetchGagal_jatuhKeJalurLamaDanLaguTetapJalan() = runVmTest {
         // Prefetch gagal (repository.audio lagu berikut melempar):
         // advance() jatuh kembali ke jalur lama — player.next() memutar
         // lewat AudioSource (1x getAudio), load() gagal memuat metadata

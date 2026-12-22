@@ -1443,3 +1443,52 @@ satu gelombang datar, semua selesai, tidak ada yang macet. Commit lokal
   (marker + JAR, HTTP 200). Bila build tetap gagal dengan error yang sama,
   penyebabnya bukan Central — langkah berikut: log --info atau cache
   dependensi (gradle/actions/setup-gradle).
+
+## 2026-12-22 — Gelombang 50 agent: hang terpecahkan + sapu bug + audit ukuran
+- Koordinator c52ce57b + 50 worker, satu gelombang datar, selesai 13:01 WIB:
+  52/52 tuntas, 49 komit lokal di atas eb97e89, HEAD ea81abb (belum di-push).
+  Cargo test 142/0/20 (diverifikasi Muse sendiri; dulu 136/0/20),
+  clippy 0, fmt bersih (1 diff api_parsing.rs diperbaiki sebelum push).
+  Kotlin @Test 453 di 32 file (dihitung koordinator). Kompilasi Kotlin
+  HANYA bisa dibuktikan CI.
+- AKAR HANG TERBUKTI (E1/E2/E5/E6, 4 verifikasi independen): watcher posisi
+  PlayerViewModel (while(true)+delay(500)) menjerat cleanup runTest 1.9.0
+  (advanceUntilIdleOr tanpa batas di finally, di luar timeout 60 dtk);
+  patch tearDown 65b5f11 tidak pernah jalan karena runTest tidak kembali.
+  Perbaikan utama cd18f73 (A4): runVmTest membatalkan viewModelScope DI
+  DALAM badan tes (55/55 + 6/6 tes). Pendukung: f031329 (E3, deadline
+  dinding 30 dtk untuk awaitLoaded/awaitReload), 897ec6e (A1, tes gagal
+  pakai stub FailingLibraryRepository — premis closed-DB SALAH, terbukti
+  dari sumber AOSP: close() lalu getWritableDatabase() membuka ulang DB
+  kosong), ea81abb (E6, LocalPlaylistViewModelTest: dispatcher diikat ke
+  testScheduler + tunggu berdeadline; 5 kegagalan + stall ~5 mnt di run
+  berikutnya bila tidak diperbaiki). Run berikutnya WAJIB memuat keempat
+  komit ini; bila tetap macet di titik yang sama, butuh thread dump jstack
+  + artefak TEST-*.xml (perubahan workflow).
+- Tes gagal init_gagalMemuat_errorBukanCrash: BUG TES, bukan bug aplikasi
+  (lihat atas); kedua assert dipertahankan, LibraryRepository +
+  getFavorites() dijadikan open semata untuk testability.
+- Bug runtime HIGH yang diperbaiki (paket C): tap lagu lain tidak ganti
+  lagu (C1, setQueue menimpa currentSongId sebelum cek); tombol Unduh +
+  retry terbatas (C5); tap playlist lokal mati (C8); MoodsScreen mati
+  (C10); 2 bug racun cache (C11, Rust: entri rusak/salah-bentuk jadi miss,
+  bukan gagal keras — fallback ytapi→Lokal terverifikasi HIDUP L4);
+  audio focus + metadata notifikasi (C12). Lihat laporan koordinator
+  untuk daftar lengkap 49 komit.
+- Ukuran APK (paket B): dex terkompresi 6.562.603 B (1,25x target — angka
+  lama 13.255.134 B adalah pra-R8). Target ≤5 MB: GAGAL, terverifikasi —
+  trim aman yang teridentifikasi hanya ratusan KB (B11: hapus keep
+  serialization, −257 class, keep ServiceLoader Coil). Keputusan target
+  masih menunggu Malik.
+- BLOKIR RILIS — .so STALE: Rust berubah (C9 konstanta, C11 cache, A7
+  parsing) tapi .so di repo masih build lama; perbaikan Rust TIDAK akan
+  sampai ke APK tanpa rebuild + upload via browser Malik. NDK ada di
+  /home/hatch/android-sdk/ndk/27.2.12479018 — rebuild dengan cargo-ndk
+  lalu upload via browser, baru push berikutnya memuatnya.
+- Koreksi: prediksi B6 (coil-network-okhttp gagal resolusi) kemungkinan
+  salah — run #15 mengeksekusi tes; klaim B7 "R8 tidak aktif" salah
+  (shrinking aktif); klaim "hang sudah diperbaiki 65b5f11" dibantah.
+- Masih butuh CI: kompilasi Kotlin + 453 tes; perbaikan KSP belum teruji
+  (run #15 dibatalkan sebelum step 7). Masih butuh perangkat: smoke test,
+  cold start + RAM. Workflow (timeout 20 mnt, upload mapping/usage/XML,
+  hapus continue-on-error) masih menunggu perubahan via browser Malik.

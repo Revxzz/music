@@ -7,18 +7,31 @@ import com.musictoday.data.local.DownloadStatus
 import com.musictoday.data.local.LibraryRepository
 import com.musictoday.data.local.MusicDatabase
 import com.musictoday.data.local.Song
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+
+/**
+ * Batas waktu DINDING (bukan virtual) untuk menunggu Room, milidetik.
+ * Query Room in-memory normalnya milidetik; 30 detik jauh di atas
+ * durasi sah, jadi tidak menambah flake pada tes yang sehat — ia
+ * hanya mengubah hang tak berbatas menjadi gagal dengan pesan jelas.
+ */
+private const val AWAIT_TIMEOUT_MS = 30_000L
+
+/** Jeda antar poll saat menunggu Room (waktu dinding). */
+private const val AWAIT_POLL_MS = 50L
 
 /**
  * Tes LibraryViewModel (Task 5 — fix pass N2).
@@ -170,14 +183,22 @@ class LibraryViewModelTest {
 
     @Test
     fun init_gagalMemuat_errorBukanCrash() = runTest {
-        // DB terpisah yang ditutup sebelum ViewModel dibuat: semua query
-        // repository melempar, ViewModel harus mengekspos error, bukan crash.
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val closedDb = Room.inMemoryDatabaseBuilder(context, MusicDatabase::class.java)
-            .allowMainThreadQueries()
-            .build()
-        closedDb.close()
-        val failingRepository = LibraryRepository(closedDb)
+        // DULU tes ini memakai Room in-memory DB yang ditutup sebelum
+        // ViewModel dibuat, dengan asumsi semua query akan melempar.
+        // Premis itu SALAH: RoomDatabase.close() hanya menutup helper-nya
+        // (RoomDatabase.close() -> SupportSQLiteOpenHelper.close()), dan
+        // query berikutnya memanggil getWritableDatabase() yang MEMBUKA
+        // ULANG database — untuk in-memory, SQLiteOpenHelper membuat
+        // database kosong yang baru (SQLiteDatabase.create(null)) lalu
+        // memanggil onCreate() sehingga Room membuat ulang seluruh
+        // skema. Akibatnya getFavorites() BERHASIL mengembalikan list
+        // kosong, refresh() selesai tanpa error, error == null, dan
+        // assert error-lah yang gagal — sementara assert isLoading lolos. Itu bug tes, bukan bug
+        // aplikasi: jalur error ViewModel sendiri sudah benar (catch
+        // Exception -> error "Gagal memuat library: ...").
+        // Perbaikan: stub deterministik yang melempar di getFavorites().
+        // LibraryRepository dibuat open khusus untuk testability ini.
+        val failingRepository = FailingLibraryRepository(db)
 
         val vm = LibraryViewModel(failingRepository, StandardTestDispatcher(testScheduler))
         awaitLoaded(vm)
@@ -188,13 +209,74 @@ class LibraryViewModelTest {
     }
 
     /**
+     * Stub [LibraryRepository] yang selalu gagal di [LibraryRepository.getFavorites]
+     * — memicu jalur error refresh() ViewModel secara deterministik.
+     * Konstruktor tetap menerima [db] dari setUp karena tidak dipakai;
+     * tidak ada query yang pernah menyentuh database.
+     */
+    private class FailingLibraryRepository(db: MusicDatabase) : LibraryRepository(db) {
+        override suspend fun getFavorites(): List<Song> {
+            throw RuntimeException("simulasi kegagalan memuat library")
+        }
+    }
+
+    /**
+     * Tunggu satu kondisi pada [LibraryViewModel.uiState] dengan deadline
+     * waktu dinding (bukan virtual).
+     *
+     * Kenapa polling, bukan `first {}` / `withTimeout` / `advanceUntilIdle`:
+     * - `first {}` (pola lama) menunggu tanpa batas: bila query Room di
+     *   thread executor-nya macet, badan `runTest` tersuspensi selamanya —
+     *   virtual time membeku, jadi timeout `runTest` tidak pernah menyala.
+     *   Itulah kandidat hang step Unit tests CI (run 50938905488 macet
+     *   34+ menit; run #15 step 6 ~8 menit di log baris 101).
+     * - `withTimeout` di dalam `runTest` tidak menolong: ia juga memakai
+     *   virtual time.
+     * - `advanceUntilIdle()` sudah terbukti salah di file ini (6 gagal di
+     *   CI run 50933865595): ia kembali selagi Room masih bekerja di
+     *   thread nyata.
+     * Poll ini membaca `uiState.value` (thread-safe), memajukan tugas
+     * TestScheduler yang jatuh tempo lewat `runCurrent()` tiap iterasi
+     * (agar resumption dari executor Room diproses), dan memberi thread
+     * Room kesempatan jalan lewat `Thread.sleep` NYATA. Bila deadline
+     * lewat, tes GAGAL dengan pesan yang menyebut kondisi yang ditunggu
+     * dan state terakhir — kriteria lolos tidak berubah, tidak ada
+     * assertion yang dilemahkan.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun TestScope.awaitState(
+        vm: LibraryViewModel,
+        predicate: (LibraryUiState) -> Boolean,
+        apaYangDitunggu: String,
+    ): LibraryUiState {
+        val deadlineMs = System.currentTimeMillis() + AWAIT_TIMEOUT_MS
+        while (true) {
+            val state = vm.uiState.value
+            if (predicate(state)) return state
+            // Proses tugas scheduler yang jatuh tempo (termasuk resumption
+            // coroutine refresh() setelah query Room selesai di thread nyata).
+            testScheduler.runCurrent()
+            val afterRun = vm.uiState.value
+            if (predicate(afterRun)) return afterRun
+            if (System.currentTimeMillis() >= deadlineMs) {
+                fail(
+                    "LibraryViewModel $apaYangDitunggu dalam ${AWAIT_TIMEOUT_MS}ms " +
+                        "(state terakhir: $afterRun). Kemungkinan executor Room " +
+                        "macet — lihat docs/TEST-HANG-RISK-E3-2026-12-22.md (R1).",
+                )
+            }
+            // Tidur NYATA (bukan delay virtual): beri thread Room waktu jalan.
+            Thread.sleep(AWAIT_POLL_MS)
+        }
+    }
+
+    /**
      * Tunggu muatan awal ViewModel selesai (isLoading=false).
-     * State awal memang loading=true, jadi first() ini hanya kembali
+     * State awal memang loading=true, jadi kondisi ini hanya terpenuhi
      * setelah refresh() selesai — sukses maupun error.
      */
-    private suspend fun awaitLoaded(vm: LibraryViewModel): LibraryUiState {
-        return vm.uiState.first { !it.isLoading }
-    }
+    private suspend fun TestScope.awaitLoaded(vm: LibraryViewModel): LibraryUiState =
+        awaitState(vm, { !it.isLoading }, "tidak selesai loading")
 
     /**
      * Tunggu satu siklus muat ulang selesai (dipicu refresh(),
@@ -203,8 +285,8 @@ class LibraryViewModelTest {
      * muatan sebelumnya sudah tidak-loading, jadi tes akan membaca state
      * basi sebelum muat ulang berjalan.
      */
-    private suspend fun awaitReload(vm: LibraryViewModel): LibraryUiState {
-        vm.uiState.first { it.isLoading }
-        return vm.uiState.first { !it.isLoading }
+    private suspend fun TestScope.awaitReload(vm: LibraryViewModel): LibraryUiState {
+        awaitState(vm, { it.isLoading }, "tidak mulai loading")
+        return awaitState(vm, { !it.isLoading }, "tidak selesai loading")
     }
 }

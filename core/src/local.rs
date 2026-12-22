@@ -13,6 +13,7 @@
 //! toleran — field yang hilang dilewati, bukan panic; bila tidak ada
 //! stream audio atau video tidak bisa diputar, error jelas dikembalikan.
 
+use crate::api::PER_ATTEMPT_TIMEOUT_SECS;
 use crate::body_limit::{read_body_limited, MAX_RESPONSE_BODY_BYTES};
 use crate::models::*;
 use reqwest::blocking::Client;
@@ -132,7 +133,12 @@ impl LocalClient {
             .all(|b| b.trim_start().to_ascii_lowercase().starts_with("https://"));
         let client = Client::builder()
             .https_only(https_only)
-            .timeout(Duration::from_secs(15))
+            // C9 (2026-12-22): dulunya literal `15` di sini — nilai yang
+            // sama dengan PER_ATTEMPT_TIMEOUT_SECS di api.rs tapi sebagai
+            // sumber kedua, jadi perubahan timeout bisa separuh jalan
+            // (ytapi 15 detik, Lokal tetap 15 detik lama). Satu sumber
+            // kebenaran: konstanta yang sama dengan klien ytapi.
+            .timeout(Duration::from_secs(PER_ATTEMPT_TIMEOUT_SECS))
             .build()?;
         Ok(Self {
             client,

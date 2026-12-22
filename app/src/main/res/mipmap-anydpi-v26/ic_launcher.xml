@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive launcher icon (API 26+). Foreground + background dipisah agar
+     launcher bisa menerapkan mask (lingkaran, squircle, teardrop) dan efek
+     parallax. Pada API < 26, sistem memakai PNG legacy di mipmap-{density}/. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>

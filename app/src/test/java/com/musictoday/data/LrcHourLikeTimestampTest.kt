@@ -75,6 +75,21 @@ class LrcHourLikeTimestampTest {
     }
 
     @Test
+    fun menitSangatBesarYangMeluapLong_barisDilewati() {
+        // A8 (triase tes 2026-12-22): menit 15 digit MUAT di Long tapi
+        // `min * 60_000` meluap — tanpa guard, baris ini lolos dengan
+        // timeMs NEGATIF. Sekarang diperlakukan seperti tag tak valid.
+        assertTrue(parseLrc("[999999999999999:00]lirik").isEmpty())
+        assertTrue(parseLrc("[153722867280912:59.999]lirik").isEmpty())
+        // Batas eksak masih diterima: 153722867280911 menit + 59,999 dtk
+        // = Long.MAX_VALUE - 55_808 — tidak meluap.
+        assertEquals(
+            listOf(LyricsLine(Long.MAX_VALUE - 55_808, "lirik")),
+            parseLrc("[153722867280911:59.999]lirik"),
+        )
+    }
+
+    @Test
     fun angkaRaksasa_barisDilewatiLirikLainTetapJalan() {
         // Perilaku saat ini (diubah worker BUG-SWEEP-B1 di working tree,
         // REVIEW-TEST-LRC B2): angka yang meluap diperlakukan seperti

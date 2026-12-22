@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive launcher icon, varian round (API 26+). Layer sama dengan
+     ic_launcher.xml; bentuk bulat diterapkan launcher lewat mask, bukan
+     lewat aset terpisah. Dirujuk AndroidManifest android:roundIcon. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>

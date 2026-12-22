@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.musictoday.data.MusicRepository
+import com.musictoday.data.local.Song
 import com.musictoday.data.smallThumbnail
 import com.musictoday.player.PlayerRepository
 import com.musictoday.player.RepeatMode
@@ -140,10 +141,9 @@ private fun formatDuration(seconds: Long): String =
  * sinyal itu dari pemanggil lewat parameter [playbackEnded]: sebuah
  * `Flow` id lagu yang baru saja selesai, yang di produksi dipasok
  * dari `Player.Listener.onPlaybackStateChanged(STATE_ENDED)` pada
- * MediaController milik MainActivity (listener itu sudah ada di sana
- * untuk sinkronisasi MiniPlayer; yang belum ada hanyalah pengiriman
- * STATE_ENDED ke flow ini — wiring kecil di MainActivity/NavGraph,
- * di luar file pass ini).
+ * MediaController milik MainActivity — wiring itu SUDAH ada
+ * (MainActivity: listener STATE_ENDED → SharedFlow → NavGraph →
+ * factory ViewModel ini).
  *
  * `onMediaItemTransition` TIDAK cocok sebagai pengganti: ExoPlayer di
  * sini hanya memegang SATU media item (`setMediaUrl` menggantinya
@@ -185,10 +185,10 @@ class PlayerViewModel(
     /**
      * Fix Pass 3 item 3: sinyal selesai nyata dari ExoPlayer — Flow id
      * lagu yang baru selesai (`Player.Listener.onPlaybackStateChanged`
-     * STATE_ENDED pada MediaController MainActivity; wiring di luar
-     * file ini, lihat KDoc kelas). Null = pakai pengamat posisi
-     * fallback ([startPositionWatch]). Default null supaya pemakaian
-     * lama (NavGraph, tes) tidak berubah.
+     * STATE_ENDED pada MediaController MainActivity; wiring sudah ada:
+     * MainActivity → NavGraph → factory ini). Null = pakai pengamat
+     * posisi fallback ([startPositionWatch]). Default null supaya
+     * pemakaian lama (tes) tidak berubah.
      */
     private val playbackEnded: Flow<String>? = null,
 ) : ViewModel() {
@@ -238,6 +238,20 @@ class PlayerViewModel(
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
     init {
+        // C1-B1: tangkap SEBELUM setQueue di bawah — setQueue menimpa
+        // currentSongId repository ke lagu awal antrean, sehingga
+        // pemeriksaan "repository sudah memutar lagu ini" di
+        // playNowAsync (yang membaca player.currentSongId) akan selalu
+        // benar bila ada lagu yang sedang diputar: tap lagu lain saat
+        // lagu berjalan tidak pernah memutar lagu baru (UI menampilkan
+        // lagu baru, audio tetap lagu lama). Tangkapan memakai id target
+        // yang akan dimuat (initialQueue bisa menggesernya dari songId).
+        val targetId = if (initialQueue.isNotEmpty()) {
+            initialQueue[initialQueueIndex.coerceIn(initialQueue.indices)].id
+        } else {
+            songId
+        }
+        val alreadyPlayingTarget = player.isPlaying && player.currentSongId == targetId
         // F3: isi antrean repository dari daftar yang ditap sebelum memuat.
         if (initialQueue.isNotEmpty()) {
             initialQueue.forEach { if (it.title.isNotBlank()) trackMeta[it.id] = it }
@@ -246,7 +260,7 @@ class PlayerViewModel(
                 ?: initialQueue[initialQueueIndex.coerceIn(initialQueue.indices)].id
             _uiState.update { it.copy(songId = currentSongId) }
         }
-        load(currentSongId, autoplayAfterLoad = autoplay)
+        load(currentSongId, autoplayAfterLoad = autoplay, alreadyPlayingThis = alreadyPlayingTarget)
         // I2: amati jalur error bersama milik repository — kegagalan dari
         // PlaybackService (jalur background) tampil di state error juga.
         // Play yang sukses menghapus error (playbackError jadi null).
@@ -289,8 +303,20 @@ class PlayerViewModel(
      * siap (dipakai init autoplay + [playQueue]); false untuk
      * [next]/[previous] karena lagunya sudah diputar duluan oleh
      * repository.
+     *
+     * C1-B1: [alreadyPlayingThis] adalah hasil tangkapan "repository
+     * sudah memutar lagu ini" SEBELUM setQueue (init / playQueue).
+     * Null = tidak ada tangkapan (load langsung) — playNowAsync
+     * menentukan sendiri dari state repository saat ini. Non-null =
+     * pakai tangkapan ini, karena setQueue sudah menimpa currentSongId
+     * repository sehingga pemeriksaan langsung di playNowAsync tidak
+     * lagi bisa dipercaya.
      */
-    fun load(id: String, autoplayAfterLoad: Boolean = false) {
+    fun load(
+        id: String,
+        autoplayAfterLoad: Boolean = false,
+        alreadyPlayingThis: Boolean? = null,
+    ) {
         currentSongId = id
         endedHandledFor = null
         if (prefetchedStreamId != id) {
@@ -339,7 +365,7 @@ class PlayerViewModel(
                 // Lagu sedang diputar (mis. setelah next()/previous()):
                 // mulai pengamat posisi fallback untuk lagu ini.
                 if (_uiState.value.isPlaying) startPositionWatch()
-                if (autoplayAfterLoad) playNowAsync()
+                if (autoplayAfterLoad) playNowAsync(alreadyPlayingThis)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -364,9 +390,15 @@ class PlayerViewModel(
         val prefetched = prefetchedStream.takeIf { prefetchedStreamId == currentSongId }
         prefetchedStream = null
         prefetchedStreamId = null
+        // C1-B3: tangkap id di Main SEBELUM withContext — membaca
+        // currentSongId di dalam withContext(dispatcher) berarti
+        // membacanya dari thread IO, dan load() lagu lain bisa
+        // mengubahnya di sela penangguhan: stream prefetched lagu lama
+        // bisa dipasangkan ke id lagu baru (audio lagu lama, UI lagu baru).
+        val id = currentSongId
         withContext(dispatcher) {
-            if (prefetched != null) player.playWithStream(currentSongId, prefetched)
-            else player.play(currentSongId)
+            if (prefetched != null) player.playWithStream(id, prefetched)
+            else player.play(id)
         }
         _uiState.update { it.copy(isPlaying = true, error = null) }
         startPositionWatch()
@@ -378,10 +410,16 @@ class PlayerViewModel(
      * saat lagu jalan), jangan putar ulang dari awal — cukup sinkronkan
      * state dan mulai pengamat posisi.
      */
-    private fun playNowAsync() {
+    private fun playNowAsync(alreadyPlayingThis: Boolean? = null) {
         viewModelScope.launch {
             try {
-                if (player.isPlaying && player.currentSongId == currentSongId) {
+                // C1-B1: bila pemanggil sudah menangkap sebelum setQueue,
+                // pakai tangkapan itu (lihat load()); bila tidak ada
+                // tangkapan, baca state repository saat ini — benar untuk
+                // load langsung karena tidak ada setQueue di antaranya.
+                val alreadyPlaying = alreadyPlayingThis
+                    ?: (player.isPlaying && player.currentSongId == currentSongId)
+                if (alreadyPlaying) {
                     _uiState.update { it.copy(isPlaying = true, error = null) }
                     startPositionWatch()
                     return@launch
@@ -424,6 +462,30 @@ class PlayerViewModel(
                 }
             }
         }
+    }
+
+    /**
+     * C5-1: metadata lagu saat ini untuk DownloadWorker.enqueue —
+     * dipakai tombol "Unduh" di PlayerScreen. Sebelum perbaikan ini
+     * tidak ada satu pun pemanggil DownloadWorker.enqueue di aplikasi,
+     * jadi fitur unduh (worker + DownloadUrlProvider yang sudah
+     * ter-wiring di Application) tidak pernah bisa dipakai dari UI.
+     * Judul/artis dari state; durasi + cover dari cache antrean bila ada
+     * (durasi di state hanya string terformat "m:ss"). Null bila belum
+     * ada lagu (songId kosong) — tombol Unduh juga dinonaktifkan.
+     */
+    fun currentSongForDownload(): Song? {
+        val state = _uiState.value
+        if (state.songId.isBlank()) return null
+        val meta = trackMeta[state.songId]
+        return Song(
+            id = state.songId,
+            title = state.title,
+            artistName = state.artist,
+            albumName = "",
+            durationSeconds = meta?.durationSeconds?.toInt() ?: 0,
+            thumbnailUrl = state.coverUrl ?: meta?.coverUrl,
+        )
     }
 
     /** Pindah ke lagu berikutnya (stop dulu bila sedang memutar, lalu muat infonya). */
@@ -500,6 +562,12 @@ class PlayerViewModel(
             // Ended-event yang telat (ganti lagu manual sudah jalan
             // duluan): jangan majukan antrean dua kali.
             if (forSongId != null && currentSongId != forSongId) return@launch
+            // C1-B2: tangkap id lagu saat advance dimulai — prefetch di
+            // bawah menangguhkan coroutine 1–4 detik (jaringan); selama
+            // itu user bisa mengetuk lagu lain (playQueue/load mengubah
+            // currentSongId secara sinkron). Penjaga sesudah prefetch
+            // membatalkan advance yang sudah basi.
+            val startId = currentSongId
             try {
                 val peeked = player.peekNextId()
                 var prefetchFailed = false
@@ -516,6 +584,12 @@ class PlayerViewModel(
                         prefetchFailed = true
                     }
                 }
+                // C1-B2: lagu berganti selama prefetch — advance ini basi.
+                // Tanpa penjaga ini, lagu hasil peek lama tetap diputar
+                // dan load(peeked) menimpa pilihan user (audio ≠ UI).
+                // Penjaga juga melindungi jalur fallback player.next() di
+                // bawah: antrean sudah milik lagu baru, bukan lagu lama.
+                if (currentSongId != startId) return@launch
                 if (peeked != null && !prefetchFailed) {
                     withContext(dispatcher) {
                         if (prefetched != null) player.nextWithStream(peeked, prefetched)
@@ -587,6 +661,9 @@ class PlayerViewModel(
      */
     fun previous() {
         viewModelScope.launch {
+            // C1-B2: sama seperti advance — tangkap id sebelum prefetch,
+            // batal bila lagu berganti selama prefetch menangguhkan.
+            val startId = currentSongId
             try {
                 val peeked = player.peekPreviousId()
                 var prefetchFailed = false
@@ -600,6 +677,8 @@ class PlayerViewModel(
                         prefetchFailed = true
                     }
                 }
+                // C1-B2: lagu berganti selama prefetch — previous ini basi.
+                if (currentSongId != startId) return@launch
                 if (peeked != null && !prefetchFailed) {
                     withContext(dispatcher) {
                         if (prefetched != null) player.nextWithStream(peeked, prefetched)
@@ -647,12 +726,16 @@ class PlayerViewModel(
     fun playQueue(tracks: List<QueueTrack>, startIndex: Int = 0) {
         if (tracks.isEmpty()) return
         autoAdvanceEnabled = true
+        // C1-B1: tangkap SEBELUM setQueue (alasan sama seperti init —
+        // setQueue menimpa currentSongId repository ke lagu target).
+        val targetId = tracks[startIndex.coerceIn(tracks.indices)].id
+        val alreadyPlayingTarget = player.isPlaying && player.currentSongId == targetId
         tracks.forEach { if (it.title.isNotBlank()) trackMeta[it.id] = it }
         player.setQueue(tracks.map { it.id }, startIndex)
         val id = player.currentSongId
             ?: tracks[startIndex.coerceIn(tracks.indices)].id
         currentSongId = id
-        load(id, autoplayAfterLoad = true)
+        load(id, autoplayAfterLoad = true, alreadyPlayingThis = alreadyPlayingTarget)
     }
 
     /**
@@ -756,7 +839,7 @@ class PlayerViewModelFactory(
     private val autoplay: Boolean = false,
     private val initialQueue: List<QueueTrack> = emptyList(),
     private val initialQueueIndex: Int = 0,
-    /** Fix Pass 3 item 3: sinyal STATE_ENDED dari ExoPlayer (lihat [PlayerViewModel]). */
+    /** Fix Pass 3 item 3: sinyal STATE_ENDED dari ExoPlayer, di-wiring MainActivity → NavGraph (lihat [PlayerViewModel]). */
     private val playbackEnded: Flow<String>? = null,
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")

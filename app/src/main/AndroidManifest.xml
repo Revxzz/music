@@ -14,6 +14,7 @@
         android:name=".MusicTodayApp"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.MusicToday"
@@ -33,10 +34,14 @@
             android:authorities="${applicationId}.androidx-startup"
             tools:node="remove" />
 
+        <!-- Splash berbasis tema (worker F3, 2026-12-22): starting
+             window teal + play putih; MainActivity.onCreate
+             mengembalikan tema ke Theme.MusicToday sebelum
+             super.onCreate. Tanpa dependensi baru, tanpa delay. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:theme="@style/Theme.MusicToday">
+            android:theme="@style/Theme.MusicToday.Splash">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

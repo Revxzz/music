@@ -1,5 +1,7 @@
 package com.musictoday.ui.detail
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -72,6 +74,15 @@ fun PlaylistScreen(
                                     placeholder = ColorPainter(MaterialTheme.colorScheme.surfaceVariant),
                                     error = ColorPainter(MaterialTheme.colorScheme.surfaceVariant),
                                     modifier = Modifier.size(120.dp),
+                                )
+                            } else {
+                                // C8: tanpa thumbnail, cover hilang total dan
+                                // header bergeser — tampilkan placeholder
+                                // seukuran cover supaya layout stabil.
+                                Box(
+                                    Modifier
+                                        .size(120.dp)
+                                        .background(MaterialTheme.colorScheme.surfaceVariant),
                                 )
                             }
                             Column(Modifier.padding(start = 16.dp)) {

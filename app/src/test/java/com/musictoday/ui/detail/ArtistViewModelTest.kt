@@ -8,8 +8,10 @@ import com.musictoday.data.MoodItem
 import com.musictoday.data.MusicRepository
 import com.musictoday.data.PlaylistDetail
 import com.musictoday.data.SectionUi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -39,6 +41,40 @@ class ArtistViewModelTest {
             artistCalls.add(id)
             artistError?.let { throw it }
             return artistDetail
+        }
+
+        override suspend fun home(): HomeResponse =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun search(query: String, filter: String?): SearchResponse =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun audio(id: String): SongStream =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun album(id: String): AlbumDetail =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun playlist(id: String): PlaylistDetail =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun moods(): List<MoodItem> =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun mood(id: String): List<SectionUi> =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun lyrics(id: String, artist: String, title: String): List<LyricsLine> =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+    }
+
+    /** Fake yang menahan respons sampai [releaseAt] dipanggil — untuk menguji state Loading dan pembatalan load basi. */
+    private class GatedFakeArtistRepository : MusicRepository {
+        val artistCalls = mutableListOf<String>()
+        private val gates = mutableListOf<CompletableDeferred<ArtistDetail>>()
+
+        override suspend fun artist(id: String): ArtistDetail {
+            artistCalls.add(id)
+            val gate = CompletableDeferred<ArtistDetail>()
+            gates.add(gate)
+            return gate.await()
+        }
+
+        fun releaseAt(index: Int, detail: ArtistDetail) {
+            gates[index].complete(detail)
         }
 
         override suspend fun home(): HomeResponse =
@@ -325,6 +361,30 @@ class ArtistViewModelTest {
     }
 
     @Test
+    fun artistSongQueue_tipeTidakDikenalMasukAntrean_playlistDanArtisTersaring() {
+        val artist = sampleArtist().copy(
+            sections = listOf(
+                ArtistSection(
+                    "Campuran",
+                    listOf(
+                        songItem("s1", "Lagu Satu"),
+                        songItem("v1", "Video Satu").copy(itemType = "video"),
+                        songItem("p1", "Playlist Satu").copy(itemType = "playlist"),
+                        songItem("a1", "Artis Satu").copy(itemType = "artist"),
+                        albumItem("al1", "Album Satu"),
+                    ),
+                ),
+            ),
+        )
+
+        val queue = artistSongQueue(artist)
+
+        // Sesuai isSongItem: lagu + tipe tak dikenal masuk antrean;
+        // album/playlist/artis tidak.
+        assertEquals(listOf("s1", "v1"), queue.map { it.id })
+    }
+
+    @Test
     fun load_gagal_pesanErrorBerisiDetailBukanKosong() = runTest {
         val vm = ArtistViewModel(
             FakeMusicRepository(artistError = RuntimeException("jaringan gagal")),
@@ -338,5 +398,62 @@ class ArtistViewModelTest {
         val message = (state as ArtistUiState.Error).message
         assertTrue(message.isNotBlank())
         assertTrue(message.contains("jaringan gagal"))
+    }
+
+    @Test
+    fun load_menampilkanLoading_selamaRepositoryBelumMenjawab() = runTest {
+        // Tes lama load_awal_stateLoading hanya memeriksa nilai awal
+        // (belum dimajukan) — tes ini membuktikan Loading benar-benar
+        // tampil selama pemuatan berlangsung.
+        val fake = GatedFakeArtistRepository()
+        val vm = ArtistViewModel(
+            fake,
+            "UCrXRY_7SVVmc6TykwhRGUNQ",
+            StandardTestDispatcher(testScheduler),
+        )
+        runCurrent()
+
+        assertTrue(vm.uiState.value is ArtistUiState.Loading)
+        assertEquals(1, fake.artistCalls.size)
+
+        fake.releaseAt(0, sampleArtist())
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertTrue(state is ArtistUiState.Success)
+        assertEquals("Denny Caknan", (state as ArtistUiState.Success).artist.name)
+    }
+
+    @Test
+    fun load_keduaMembatalkanLoadPertama_hasilBasiTidakMenimpa() = runTest {
+        // BUG (audit tes 2026-12-22): load() dulu meluncurkan coroutine
+        // baru tanpa membatalkan pemuatan sebelumnya, jadi respons lama
+        // yang selesai belakangan bisa menimpa hasil terbaru. Tes ini
+        // gagal sebelum perbaikan single-flight di load().
+        val fake = GatedFakeArtistRepository()
+        val vm = ArtistViewModel(
+            fake,
+            "UCrXRY_7SVVmc6TykwhRGUNQ",
+            StandardTestDispatcher(testScheduler),
+        )
+        runCurrent()
+        assertTrue(vm.uiState.value is ArtistUiState.Loading)
+        assertEquals(1, fake.artistCalls.size)
+
+        vm.load()
+        runCurrent()
+        assertEquals(2, fake.artistCalls.size)
+        assertTrue(vm.uiState.value is ArtistUiState.Loading)
+
+        // Respons load pertama (basi) dilepas belakangan: tidak boleh menimpa.
+        fake.releaseAt(0, sampleArtist().copy(name = "Artis Lama"))
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value is ArtistUiState.Loading)
+
+        fake.releaseAt(1, sampleArtist())
+        advanceUntilIdle()
+        val state = vm.uiState.value
+        assertTrue(state is ArtistUiState.Success)
+        assertEquals("Denny Caknan", (state as ArtistUiState.Success).artist.name)
     }
 }

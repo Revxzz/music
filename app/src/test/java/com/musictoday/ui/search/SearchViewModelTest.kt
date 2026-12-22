@@ -91,19 +91,28 @@ class SearchViewModelTest {
         }
     }
 
-    /** Fake yang menahan respons sampai [release] dipanggil — untuk menguji state Loading. */
+    /** Fake yang menahan respons sampai [release]/[releaseAt]/[failAt] dipanggil — untuk menguji state Loading dan pembatalan hasil basi. */
     private class GatedFakeSearchRepository : MusicRepository by NoopRepository {
         var searchCalls = 0
-        private var gate: kotlinx.coroutines.CompletableDeferred<SearchResponse>? = null
+        private val gates = mutableListOf<kotlinx.coroutines.CompletableDeferred<SearchResponse>>()
 
         override suspend fun search(query: String, filter: String?): SearchResponse {
             searchCalls++
-            gate = kotlinx.coroutines.CompletableDeferred()
-            return gate!!.await()
+            val gate = kotlinx.coroutines.CompletableDeferred<SearchResponse>()
+            gates.add(gate)
+            return gate.await()
         }
 
         fun release(response: SearchResponse) {
-            gate?.complete(response)
+            gates.last().complete(response)
+        }
+
+        fun releaseAt(index: Int, response: SearchResponse) {
+            gates[index].complete(response)
+        }
+
+        fun failAt(index: Int, error: Throwable) {
+            gates[index].completeExceptionally(error)
         }
     }
 
@@ -197,6 +206,39 @@ class SearchViewModelTest {
 
         assertEquals(1, fake.searchCalls.size)
         assertEquals("payung teduh", fake.searchCalls[0].first)
+    }
+
+    @Test
+    fun `ganti filter saat query baru masih dalam debounce tidak memanggil dengan query lama`() = runTest {
+        setMain(this)
+        // BUG (audit C3 2026-12-22): filter yang diganti selagi query baru
+        // masih dalam jendela debounce memicu pencarian dengan query
+        // debounce yang sudah basi — panggilan API boros yang hasilnya
+        // langsung dibuang. Tes ini gagal sebelum perbaikan (2 panggilan
+        // setelah ganti filter, bukan 1).
+        val fake = FakeMusicRepository()
+        val viewModel = SearchViewModel(fake, debounceMillis = 300)
+
+        viewModel.onQueryChange("payung teduh")
+        advanceTimeBy(300)
+        runCurrent()
+        assertEquals(listOf("payung teduh" to null), fake.searchCalls)
+
+        // Ketik query baru (masih dalam jendela debounce), lalu ganti filter.
+        viewModel.onQueryChange("payung teduh baru")
+        advanceTimeBy(100)
+        viewModel.onFilterSelected(SearchFilter.SONGS)
+        runCurrent()
+        assertEquals(1, fake.searchCalls.size)
+
+        // Debounce selesai: hanya satu pencarian baru, dengan query
+        // terbaru + filter terbaru.
+        advanceTimeBy(300)
+        runCurrent()
+        assertEquals(
+            listOf("payung teduh" to null, "payung teduh baru" to "songs"),
+            fake.searchCalls,
+        )
     }
 
     @Test
@@ -418,5 +460,101 @@ class SearchViewModelTest {
         val success = state as SearchUiState.Success
         assertEquals(null, success.topResult)
         assertEquals(2, success.results.size)
+    }
+
+    @Test
+    fun `query hanya spasi tidak memanggil repository dan tetap Idle`() = runTest {
+        setMain(this)
+        val fake = FakeMusicRepository()
+        val viewModel = SearchViewModel(fake, debounceMillis = 300)
+
+        viewModel.onQueryChange("   ")
+        advanceTimeBy(1_000)
+        runCurrent()
+
+        assertEquals(SearchUiState.Idle, viewModel.uiState.value)
+        assertTrue(fake.searchCalls.isEmpty())
+    }
+
+    @Test
+    fun `retry saat query kosong tidak memanggil repository`() = runTest {
+        setMain(this)
+        val fake = FakeMusicRepository()
+        val viewModel = SearchViewModel(fake, debounceMillis = 300)
+
+        viewModel.retry()
+        advanceTimeBy(1_000)
+        runCurrent()
+
+        assertEquals(SearchUiState.Idle, viewModel.uiState.value)
+        assertTrue(fake.searchCalls.isEmpty())
+    }
+
+    @Test
+    fun `menghapus query saat pencarian berjalan membatalkan hasil basi`() = runTest {
+        setMain(this)
+        val fake = GatedFakeSearchRepository()
+        val viewModel = SearchViewModel(fake, debounceMillis = 300)
+
+        viewModel.onQueryChange("payung teduh")
+        advanceTimeBy(300)
+        runCurrent()
+        assertEquals(SearchUiState.Loading, viewModel.uiState.value)
+
+        viewModel.onQueryChange("")
+        advanceTimeBy(300)
+        runCurrent()
+        assertEquals(SearchUiState.Idle, viewModel.uiState.value)
+
+        // Respons pencarian lama dilepas belakangan: tidak boleh muncul.
+        fake.release(sampleSearch("payung teduh", null))
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(SearchUiState.Idle, viewModel.uiState.value)
+    }
+
+    @Test
+    fun `retry yang basi tidak menimpa pencarian terbaru`() = runTest {
+        setMain(this)
+        // BUG (audit tes 2026-12-22): retry() dulu berjalan di coroutine
+        // sendiri di luar collectLatest, jadi pencarian retry (query lama)
+        // bisa selesai belakangan dan menimpa hasil pencarian terbaru.
+        // Tes ini gagal sebelum perbaikan runSearch single-flight.
+        val fake = GatedFakeSearchRepository()
+        val viewModel = SearchViewModel(fake, debounceMillis = 300)
+
+        viewModel.onQueryChange("payung teduh")
+        advanceTimeBy(300)
+        runCurrent()
+        assertEquals(SearchUiState.Loading, viewModel.uiState.value)
+
+        fake.failAt(0, RuntimeException("timeout"))
+        runCurrent()
+        assertTrue(viewModel.uiState.value is SearchUiState.Error)
+
+        // Retry query lama masih berjalan saat pengguna mengetik query baru.
+        viewModel.retry()
+        runCurrent()
+        assertEquals(2, fake.searchCalls)
+        assertEquals(SearchUiState.Loading, viewModel.uiState.value)
+
+        viewModel.onQueryChange("payung")
+        advanceTimeBy(300)
+        runCurrent()
+        assertEquals(3, fake.searchCalls)
+        assertEquals(SearchUiState.Loading, viewModel.uiState.value)
+
+        // Respons retry (basi) dilepas belakangan: tidak boleh menimpa.
+        fake.releaseAt(1, sampleSearch("payung teduh", null))
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(SearchUiState.Loading, viewModel.uiState.value)
+
+        fake.releaseAt(2, sampleSearch("payung", null))
+        advanceTimeBy(1)
+        runCurrent()
+        val state = viewModel.uiState.value
+        assertTrue(state is SearchUiState.Success)
+        assertEquals("Parade Hujan", (state as SearchUiState.Success).topResult?.title)
     }
 }

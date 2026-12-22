@@ -1,4 +1,33 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.MusicToday" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <!-- Tema splash (worker F3, 2026-12-22) — TANPA dependensi baru.
+         Pola klasik berbasis tema, bukan SplashScreen library
+         (androidx.core:core-splashscreen BELUM ada di
+         app/build.gradle.kts; lihat docs/analysis/SPLASH-F3-2026-12-22.md
+         untuk usulan penambahannya):
+         - Android < 12: `windowBackground` digambar sistem sebagai
+           starting window sebelum frame pertama, lalu hilang otomatis
+           saat konten tergambar. Tanpa delay buatan, tanpa kode.
+         - Android 12+: sistem memakai atribut windowSplashScreen*
+           (latar teal + ikon play putih, gema ikon launcher).
+         Ikon splash = foreground adaptive icon worker F1
+         (@drawable/ic_launcher_foreground): bila worker F2 mengganti
+         foreground itu dengan logo final, splash ikut berubah otomatis.
+         Tema ini HANYA dipakai MainActivity di AndroidManifest.xml;
+         MainActivity.onCreate memanggil setTheme(Theme.MusicToday)
+         sebelum super.onCreate supaya latar teal tidak menetap sebagai
+         latar activity. Splash hilang di frame pertama (TTID), BUKAN
+         saat Home siap (TTFD/reportFullyDrawn, worker D4) — menahan
+         splash sampai konten siap butuh SplashScreen library, itu
+         bagian dari usulan dependensi di dokumen di atas. -->
+    <style name="Theme.MusicToday.Splash" parent="Theme.MusicToday">
+        <item name="android:windowBackground">@drawable/splash_background</item>
+        <!-- Android 12+ (API 31+): diabaikan di API lebih rendah. -->
+        <item name="android:windowSplashScreenBackground">@color/splash_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/splash_background</item>
+        <item name="android:windowSplashScreenAnimationDuration">1000</item>
+    </style>
 </resources>

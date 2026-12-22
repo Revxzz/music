@@ -55,6 +55,11 @@ internal fun formatDurationSeconds(seconds: ULong?): String {
     return "${total / 60}:${(total % 60).toString().padStart(2, '0')}"
 }
 
+/** Subjudul baris item: subtitle bila ada isinya, bila kosong/null pakai nama artis. */
+internal fun musicItemSubtitle(item: MusicItem): String =
+    item.subtitle?.takeIf { it.isNotBlank() }
+        ?: item.artists.joinToString(", ") { it.name }
+
 /** Satu baris item musik: thumbnail kecil + judul + subjudul, bisa diklik. */
 @Composable
 internal fun MusicItemRow(
@@ -94,7 +99,10 @@ internal fun MusicItemRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            val sub = item.subtitle ?: item.artists.joinToString(", ") { it.name }
+            // C6: subtitle "" (bukan null) sebelumnya menelan fallback nama
+            // artis — `subtitle ?: artis` tidak jatuh ke artis bila subtitle
+            // string kosong dari API (Rust: Option<String>, "" = Some("")).
+            val sub = musicItemSubtitle(item)
             if (sub.isNotBlank()) {
                 Text(
                     text = sub,

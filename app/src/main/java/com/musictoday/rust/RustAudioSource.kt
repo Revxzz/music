@@ -40,6 +40,12 @@ fun SongStream.toStreamInfo(): StreamInfo {
         // AudioSource.kt); tidak ada pemakai StreamInfo.itag yang
         // membutuhkan nilai itag asli untuk memutar.
         itag = best.itag?.toInt() ?: 0,
+        // C12 (2026-12-22): metadata untuk MediaMetadata notifikasi —
+        // SongStream sudah membawa judul + author dari /api/music/audio;
+        // sebelumnya dibuang di sini, sehingga MediaItem tidak pernah
+        // punya judul/artis (notifikasi/lock screen kosong).
+        title = title,
+        artist = author,
     )
 }
 

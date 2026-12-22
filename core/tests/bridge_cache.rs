@@ -145,3 +145,78 @@ fn live_bridge_home_second_call_served_from_cache() {
         "F1: second home() must be served from the cache file, not the network"
     );
 }
+
+/// C11 (sapu bug runtime 2026-12-22): entri cache yang isinya JSON
+/// terpotong (tulis non-atomik + proses mati di tengah jalan) dulu
+/// membuat `home()` gagal keras dengan `Error::Json` TANPA mencoba
+/// jaringan — dan racun itu bertahan sampai TTL habis (1 jam).
+/// Kini entri rusak dianggap miss: jaringan dicoba, respons segar
+/// dikembalikan, dan file cache diganti isi yang valid.
+#[test]
+fn corrupt_cache_entry_is_treated_as_miss() {
+    let (port, count) = start_server(sample("home"));
+    let dir = tmpdir("corrupt");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("home.json"), "{\"success\":true,\"sections\":[{").unwrap();
+    let c = YtapiClient::with_base(&format!("http://127.0.0.1:{port}"))
+        .unwrap()
+        .with_cache(FileCache::new(&dir))
+        .with_retry_policy(0, 10);
+    let got = c
+        .home()
+        .expect("home() must recover from a corrupt cache entry");
+    let expected = parse_home(&sample("home")).expect("sample must parse");
+    assert_eq!(got, expected);
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "C11: corrupt cache entry must trigger exactly one network fetch"
+    );
+    // File racun sudah diganti isi yang valid — panggilan berikut
+    // dilayani dari cache tanpa jaringan lagi.
+    let second = c.home().expect("second home()");
+    assert_eq!(second, expected);
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "second call must hit cache"
+    );
+}
+
+/// C11: badan JSON valid tapi bentuknya tidak cocok dengan
+/// `HomeResponse` (mis. API berubah bentuk) yang tertulis di cache
+/// dulu meracuni semua panggilan berikut sampai TTL habis — karena
+/// badan disimpan SEBELUM validasi bentuk. Kini badan seperti itu
+/// dianggap miss dan tidak pernah disimpan.
+#[test]
+fn wrong_shape_cache_entry_is_treated_as_miss() {
+    let (port, count) = start_server(sample("home"));
+    let dir = tmpdir("wrong-shape");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("home.json"),
+        r#"{"success":true,"sections":"bukan-array"}"#,
+    )
+    .unwrap();
+    let c = YtapiClient::with_base(&format!("http://127.0.0.1:{port}"))
+        .unwrap()
+        .with_cache(FileCache::new(&dir))
+        .with_retry_policy(0, 10);
+    let got = c
+        .home()
+        .expect("home() must recover from a wrong-shape cache entry");
+    let expected = parse_home(&sample("home")).expect("sample must parse");
+    assert_eq!(got, expected);
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "C11: wrong-shape cache entry must trigger exactly one network fetch"
+    );
+    let second = c.home().expect("second home()");
+    assert_eq!(second, expected);
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "second call must hit cache"
+    );
+}

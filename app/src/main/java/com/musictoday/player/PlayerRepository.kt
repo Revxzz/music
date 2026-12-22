@@ -13,6 +13,21 @@ import kotlinx.coroutines.flow.asStateFlow
 /** Abstraksi ExoPlayer agar PlayerRepository bisa diuji tanpa Android. */
 interface Player {
     fun setMediaUrl(url: String)
+
+    /**
+     * C12 (2026-12-22): pasang URL + metadata lagu sekaligus, supaya
+     * MediaItem yang dibuat implementasi membawa `mediaId` + `MediaMetadata`
+     * (judul/artis/cover) untuk notifikasi media / lock screen / Android
+     * Auto. Default mendelegasikan ke [setMediaUrl] satu argumen —
+     * implementasi lama / fake di tes tidak rusak (mereka tetap menerima
+     * URL; hanya metadata yang tidak diteruskan). Implementasi produksi
+     * ([PlaybackService.ExoPlayerPlayer]) meng-override versi ini.
+     * `metadata` null = tidak ada metadata yang diketahui (perilaku lama).
+     */
+    fun setMediaUrl(url: String, metadata: TrackMeta?) {
+        setMediaUrl(url)
+    }
+
     fun play()
     fun pause()
     fun stop()
@@ -24,6 +39,20 @@ interface Player {
      */
     fun positionMs(): Long = 0L
 }
+
+/**
+ * Metadata minimal satu lagu untuk MediaItem (C12, 2026-12-22).
+ * Pure Kotlin (tanpa Android) supaya bisa dibangun + diuji di JVM.
+ * `artworkUri` opsional — `SongStream` tidak membawa thumbnail, jadi
+ * jalur stream mengisinya null; cover dari cache ViewModel belum
+ * dirutekan ke sini (item terbuka, lihat laporan C12).
+ */
+data class TrackMeta(
+    val id: String = "",
+    val title: String = "",
+    val artist: String = "",
+    val artworkUri: String? = null,
+)
 
 /** Penjadwal sekali-jalan untuk sleep timer; abstraksi agar bisa diuji tanpa waktu nyata. */
 interface SleepTimerScheduler {
@@ -53,7 +82,12 @@ class RealSleepTimerScheduler(
     private var shutDown = false
 
     override fun schedule(delayMillis: Long, action: () -> Unit): SleepTimerHandle {
-        val exec = synchronized(lock) {
+        // C1-B4: penjadwalan HARUS di dalam lock — di luar lock,
+        // shutdown() dari thread lain bisa mematikan executor di antara
+        // pengambilan referensi dan pemanggilan schedule() → balapan
+        // yang berakhir RejectedExecutionException. schedule() sendiri
+        // non-blocking (hanya mendaftarkan tugas), jadi tidak ada deadlock.
+        val future: ScheduledFuture<*> = synchronized(lock) {
             if (shutDown) {
                 // Fix Pass 3 item 4: mesin playback process-scoped dan
                 // dipakai bersama UI — onDestroy service mematikan
@@ -66,10 +100,8 @@ class RealSleepTimerScheduler(
                 }
                 shutDown = false
             }
-            current
+            current.schedule({ action() }, delayMillis, TimeUnit.MILLISECONDS)
         }
-        val future: ScheduledFuture<*> =
-            exec.schedule({ action() }, delayMillis, TimeUnit.MILLISECONDS)
         return SleepTimerHandle { future.cancel(false) }
     }
 
@@ -207,6 +239,15 @@ class PlayerRepository(
     private var queueGeneration: Int = 0
     /** ID lagu yang terakhir berhasil diputar / dipilih lewat [setQueue]. */
     private var currentId: String? = null
+    /**
+     * C12 (2026-12-22): metadata lagu saat ini (judul/artis dari
+     * [StreamInfo]), diset bersama [currentId] di [playInternal] dan
+     * [resolveStreamForSession]. Dibaca [PlaybackService] untuk mengisi
+     * `MediaMetadata` item yang di-resolve lewat MediaSession (jalur
+     * notifikasi / Android Auto). Null bila belum ada lagu yang diputar.
+     * Dilindungi `lock` seperti [currentId].
+     */
+    private var currentMeta: TrackMeta? = null
 
     /** Apakah sedang memutar. */
     val isPlaying: Boolean
@@ -223,6 +264,10 @@ class PlayerRepository(
     /** ID lagu saat ini, atau null bila belum ada lagu yang diputar/dipilih. */
     val currentSongId: String?
         get() = synchronized(lock) { currentId }
+
+    /** C12: metadata lagu saat ini, atau null bila belum ada lagu yang diputar. */
+    val currentTrackMeta: TrackMeta?
+        get() = synchronized(lock) { currentMeta }
 
     /** Salinan antrean saat ini (urutan asli [setQueue], bukan urutan acak). */
     val queue: List<String>
@@ -322,6 +367,8 @@ class PlayerRepository(
         synchronized(lock) {
             playing = true
             currentId = songId
+            // C12: simpan metadata untuk MediaItem sesi (judul/artis).
+            currentMeta = TrackMeta(id = songId, title = info.title, artist = info.artist)
             // Jaga antrean tetap sinkron: bila lagu ini ada di antrean,
             // posisi antrean mengikuti lagu yang sedang diputar.
             val idx = queueIds.indexOf(songId)
@@ -387,10 +434,15 @@ class PlayerRepository(
     private fun playInternal(songId: String, prefetched: StreamInfo? = null) {
         val info = resolveStream(songId, prefetched)
         synchronized(lock) {
-            player.setMediaUrl(info.url)
+            // C12: metadata ikut ke player supaya MediaItem membawa
+            // mediaId + MediaMetadata (judul/artis) — sebelumnya hanya
+            // URL mentah, notifikasi/lock screen kosong.
+            val meta = TrackMeta(id = songId, title = info.title, artist = info.artist)
+            player.setMediaUrl(info.url, meta)
             player.play()
             playing = true
             currentId = songId
+            currentMeta = meta
             // Jaga antrean tetap sinkron: bila lagu ini ada di antrean,
             // posisi antrean mengikuti lagu yang sedang diputar.
             val idx = queueIds.indexOf(songId)

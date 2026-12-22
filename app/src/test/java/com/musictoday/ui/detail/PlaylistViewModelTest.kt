@@ -7,8 +7,10 @@ import com.musictoday.data.MoodItem
 import com.musictoday.data.MusicRepository
 import com.musictoday.data.PlaylistDetail
 import com.musictoday.data.SectionUi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -38,6 +40,40 @@ class PlaylistViewModelTest {
             playlistCalls.add(id)
             playlistError?.let { throw it }
             return playlistDetail
+        }
+
+        override suspend fun home(): HomeResponse =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun search(query: String, filter: String?): SearchResponse =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun audio(id: String): SongStream =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun album(id: String): AlbumDetail =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun artist(id: String): ArtistDetail =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun moods(): List<MoodItem> =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun mood(id: String): List<SectionUi> =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun lyrics(id: String, artist: String, title: String): List<LyricsLine> =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+    }
+
+    /** Fake yang menahan respons sampai [releaseAt] dipanggil — untuk menguji state Loading dan pembatalan load basi. */
+    private class GatedFakePlaylistRepository : MusicRepository {
+        val playlistCalls = mutableListOf<String>()
+        private val gates = mutableListOf<CompletableDeferred<PlaylistDetail>>()
+
+        override suspend fun playlist(id: String): PlaylistDetail {
+            playlistCalls.add(id)
+            val gate = CompletableDeferred<PlaylistDetail>()
+            gates.add(gate)
+            return gate.await()
+        }
+
+        fun releaseAt(index: Int, detail: PlaylistDetail) {
+            gates[index].complete(detail)
         }
 
         override suspend fun home(): HomeResponse =
@@ -232,5 +268,62 @@ class PlaylistViewModelTest {
         val message = (state as PlaylistUiState.Error).message
         assertTrue(message.isNotBlank())
         assertTrue(message.contains("playlist tidak ditemukan"))
+    }
+
+    @Test
+    fun load_menampilkanLoading_selamaRepositoryBelumMenjawab() = runTest {
+        // Tes lama load_awal_stateLoading hanya memeriksa nilai awal
+        // (belum dimajukan) — tes ini membuktikan Loading benar-benar
+        // tampil selama pemuatan berlangsung.
+        val fake = GatedFakePlaylistRepository()
+        val vm = PlaylistViewModel(
+            fake,
+            "RDCLAK5uy_nDL8KeBrUagwyISwNmyEiSfYgz1gVCesg",
+            StandardTestDispatcher(testScheduler),
+        )
+        runCurrent()
+
+        assertTrue(vm.uiState.value is PlaylistUiState.Loading)
+        assertEquals(1, fake.playlistCalls.size)
+
+        fake.releaseAt(0, samplePlaylist())
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertTrue(state is PlaylistUiState.Success)
+        assertEquals("Mellow Pop Classics", (state as PlaylistUiState.Success).playlist.title)
+    }
+
+    @Test
+    fun load_keduaMembatalkanLoadPertama_hasilBasiTidakMenimpa() = runTest {
+        // BUG (audit tes 2026-12-22): load() dulu meluncurkan coroutine
+        // baru tanpa membatalkan pemuatan sebelumnya, jadi respons lama
+        // yang selesai belakangan bisa menimpa hasil terbaru. Tes ini
+        // gagal sebelum perbaikan single-flight di load().
+        val fake = GatedFakePlaylistRepository()
+        val vm = PlaylistViewModel(
+            fake,
+            "RDCLAK5uy_nDL8KeBrUagwyISwNmyEiSfYgz1gVCesg",
+            StandardTestDispatcher(testScheduler),
+        )
+        runCurrent()
+        assertTrue(vm.uiState.value is PlaylistUiState.Loading)
+        assertEquals(1, fake.playlistCalls.size)
+
+        vm.load()
+        runCurrent()
+        assertEquals(2, fake.playlistCalls.size)
+        assertTrue(vm.uiState.value is PlaylistUiState.Loading)
+
+        // Respons load pertama (basi) dilepas belakangan: tidak boleh menimpa.
+        fake.releaseAt(0, samplePlaylist().copy(title = "Playlist Lama"))
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value is PlaylistUiState.Loading)
+
+        fake.releaseAt(1, samplePlaylist())
+        advanceUntilIdle()
+        val state = vm.uiState.value
+        assertTrue(state is PlaylistUiState.Success)
+        assertEquals("Mellow Pop Classics", (state as PlaylistUiState.Success).playlist.title)
     }
 }

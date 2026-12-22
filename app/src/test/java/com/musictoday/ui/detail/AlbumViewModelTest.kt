@@ -7,8 +7,10 @@ import com.musictoday.data.MoodItem
 import com.musictoday.data.MusicRepository
 import com.musictoday.data.PlaylistDetail
 import com.musictoday.data.SectionUi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -38,6 +40,40 @@ class AlbumViewModelTest {
             albumCalls.add(id)
             albumError?.let { throw it }
             return albumDetail
+        }
+
+        override suspend fun home(): HomeResponse =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun search(query: String, filter: String?): SearchResponse =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun audio(id: String): SongStream =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun artist(id: String): ArtistDetail =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun playlist(id: String): PlaylistDetail =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun moods(): List<MoodItem> =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun mood(id: String): List<SectionUi> =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+        override suspend fun lyrics(id: String, artist: String, title: String): List<LyricsLine> =
+            throw UnsupportedOperationException("tidak dipakai tes ini")
+    }
+
+    /** Fake yang menahan respons sampai [releaseAt] dipanggil — untuk menguji state Loading dan pembatalan load basi. */
+    private class GatedFakeAlbumRepository : MusicRepository {
+        val albumCalls = mutableListOf<String>()
+        private val gates = mutableListOf<CompletableDeferred<AlbumDetail>>()
+
+        override suspend fun album(id: String): AlbumDetail {
+            albumCalls.add(id)
+            val gate = CompletableDeferred<AlbumDetail>()
+            gates.add(gate)
+            return gate.await()
+        }
+
+        fun releaseAt(index: Int, detail: AlbumDetail) {
+            gates[index].complete(detail)
         }
 
         override suspend fun home(): HomeResponse =
@@ -217,5 +253,62 @@ class AlbumViewModelTest {
         val message = (state as AlbumUiState.Error).message
         assertTrue(message.isNotBlank())
         assertTrue(message.contains("album tidak ditemukan"))
+    }
+
+    @Test
+    fun load_menampilkanLoading_selamaRepositoryBelumMenjawab() = runTest {
+        // Tes lama load_awal_stateLoading hanya memeriksa nilai awal
+        // (belum dimajukan) — tes ini membuktikan Loading benar-benar
+        // tampil selama pemuatan berlangsung.
+        val fake = GatedFakeAlbumRepository()
+        val vm = AlbumViewModel(
+            fake,
+            "MPREb_Td7gsVHlRUa",
+            StandardTestDispatcher(testScheduler),
+        )
+        runCurrent()
+
+        assertTrue(vm.uiState.value is AlbumUiState.Loading)
+        assertEquals(1, fake.albumCalls.size)
+
+        fake.releaseAt(0, sampleAlbum())
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertTrue(state is AlbumUiState.Success)
+        assertEquals("Negoro Angin", (state as AlbumUiState.Success).album.title)
+    }
+
+    @Test
+    fun load_keduaMembatalkanLoadPertama_hasilBasiTidakMenimpa() = runTest {
+        // BUG (audit tes 2026-12-22): load() dulu meluncurkan coroutine
+        // baru tanpa membatalkan pemuatan sebelumnya, jadi respons lama
+        // yang selesai belakangan bisa menimpa hasil terbaru. Tes ini
+        // gagal sebelum perbaikan single-flight di load().
+        val fake = GatedFakeAlbumRepository()
+        val vm = AlbumViewModel(
+            fake,
+            "MPREb_Td7gsVHlRUa",
+            StandardTestDispatcher(testScheduler),
+        )
+        runCurrent()
+        assertTrue(vm.uiState.value is AlbumUiState.Loading)
+        assertEquals(1, fake.albumCalls.size)
+
+        vm.load()
+        runCurrent()
+        assertEquals(2, fake.albumCalls.size)
+        assertTrue(vm.uiState.value is AlbumUiState.Loading)
+
+        // Respons load pertama (basi) dilepas belakangan: tidak boleh menimpa.
+        fake.releaseAt(0, sampleAlbum().copy(title = "Album Lama"))
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value is AlbumUiState.Loading)
+
+        fake.releaseAt(1, sampleAlbum())
+        advanceUntilIdle()
+        val state = vm.uiState.value
+        assertTrue(state is AlbumUiState.Success)
+        assertEquals("Negoro Angin", (state as AlbumUiState.Success).album.title)
     }
 }

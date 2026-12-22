@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Latar splash untuk Android < 12 (worker F3, 2026-12-22).
+     Dipakai sebagai `android:windowBackground` tema
+     Theme.MusicToday.Splash: sistem menggambar drawable ini sebagai
+     starting window sebelum frame pertama, lalu hilang otomatis saat
+     konten tergambar — tanpa delay buatan, tanpa kode. Di Android 12+
+     sistem memakai atribut windowSplashScreen* di themes.xml sebagai
+     gantinya; drawable ini tetap dipakai sebagai fallback bila
+     atribut itu tidak berlaku. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/splash_background" />
+    <!-- Ikon = foreground adaptive icon (worker F1): vektor play putih
+         di safe zone 66dp, jadi tidak terpotong mask apa pun. Bila
+         worker F2 mengganti ic_launcher_foreground dengan logo final,
+         splash ikut berubah otomatis tanpa sentuh file ini. -->
+    <item
+        android:drawable="@drawable/ic_launcher_foreground"
+        android:gravity="center"
+        android:width="108dp"
+        android:height="108dp" />
+</layer-list>

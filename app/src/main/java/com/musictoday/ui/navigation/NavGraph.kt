@@ -33,6 +33,10 @@ import com.musictoday.ui.detail.AlbumScreen
 import com.musictoday.ui.detail.AlbumViewModel
 import com.musictoday.ui.detail.ArtistScreen
 import com.musictoday.ui.detail.ArtistViewModel
+import com.musictoday.ui.detail.LocalPlaylistScreen
+import com.musictoday.ui.detail.LocalPlaylistViewModel
+import com.musictoday.ui.detail.MoodsScreen
+import com.musictoday.ui.detail.MoodsViewModel
 import com.musictoday.ui.detail.PlaylistScreen
 import com.musictoday.ui.detail.PlaylistViewModel
 import com.musictoday.ui.home.HomeScreen
@@ -72,6 +76,11 @@ import uniffi.musictoday_core.MusicItem
  * dibuat (initialQueue + autoplay) — jadi tap = antrean terisi + lagu
  * langsung diputar, dan metadata daftar dipakai supaya satu pemutaran
  * hanya memanggil audio() sekali.
+ *
+ * C10 (sapu bug navigasi): songId di-encode di Routes.player()/lyrics()
+ * (B1-16 melewatkan keduanya); navigateToItem/onPlaySong/MiniPlayer
+ * memakai launchSingleTop anti-duplikat; rute "moods" didaftarkan —
+ * MoodsScreen sudah jadi sejak Task 5B tapi tak punya rute (layar mati).
  */
 object Routes {
     const val HOME = "home"
@@ -80,8 +89,10 @@ object Routes {
     const val ARTIST = "artist/{id}"
     const val ALBUM = "album/{id}"
     const val PLAYLIST = "playlist/{id}"
+    const val LOCAL_PLAYLIST = "local-playlist/{id}"
     const val PLAYER = "player/{songId}?coverUrl={coverUrl}"
     const val LYRICS = "lyrics/{songId}?artist={artist}&title={title}"
+    const val MOODS = "moods"
 
     // BUG-SWEEP-B1 butir 16: id di-encode seperti coverUrl/artis/judul —
     // id yang mengandung '/' atau karakter rute lain akan memecah rute
@@ -91,13 +102,21 @@ object Routes {
     fun album(id: String) = "album/${Uri.encode(id)}"
     fun playlist(id: String) = "playlist/${Uri.encode(id)}"
 
+    /** Playlist lokal (Room, id Long) — rute terpisah dari playlist remote. */
+    fun localPlaylist(id: Long) = "local-playlist/$id"
+
+    // C10: songId di-encode juga — B1-16 hanya memperbaiki artist/album/
+    // playlist, player()/lyrics() masih memakai songId mentah di segmen
+    // path, jadi id yang mengandung '/' (mis. id gabungan/legacy) memecah
+    // rute. NavHost men-decode argumen path, jadi ViewModel tetap menerima
+    // id mentah; untuk id YouTube biasa encode adalah no-op.
     /** coverUrl di-encode: URL cover mengandung '?', '&', '=' yang akan memecah query bila mentah. */
     fun player(songId: String, coverUrl: String? = null): String =
-        "player/$songId" + if (coverUrl != null) "?coverUrl=${Uri.encode(coverUrl)}" else ""
+        "player/${Uri.encode(songId)}" + if (coverUrl != null) "?coverUrl=${Uri.encode(coverUrl)}" else ""
 
     /** Artis/judul di-encode: bisa mengandung '/', '&', spasi. */
     fun lyrics(songId: String, artist: String = "", title: String = ""): String =
-        "lyrics/$songId?artist=${Uri.encode(artist)}&title=${Uri.encode(title)}"
+        "lyrics/${Uri.encode(songId)}?artist=${Uri.encode(artist)}&title=${Uri.encode(title)}"
 }
 
 /** Rute tujuan untuk satu item, murni (bisa dites tanpa NavController). */
@@ -121,7 +140,12 @@ fun navigateToItem(
     if (item.itemType != "artist" && item.itemType != "album" && item.itemType != "playlist") {
         onSongOpened(item)
     }
-    navController.navigate(routeForItem(item))
+    // C10: launchSingleTop — tap ganda cepat pada item yang sama (atau
+    // tap ulang item yang sudah terbuka) tidak lagi menumpuk dua destinasi
+    // identik di back stack; back tidak menampilkan layar yang sama 2x.
+    navController.navigate(routeForItem(item)) {
+        launchSingleTop = true
+    }
 }
 
 /**
@@ -195,7 +219,12 @@ fun MusicTodayNavGraph(
                 artist = track.artist,
                 coverUrl = track.coverUrl,
             )
-            navController.navigate(Routes.player(track.id, track.coverUrl))
+            // C10: launchSingleTop — tap ganda cepat pada lagu yang sama
+            // tidak menumpuk dua player identik; lagu berbeda tetap
+            // membuka destinasi baru (rute berbeda) seperti sebelumnya.
+            navController.navigate(Routes.player(track.id, track.coverUrl)) {
+                launchSingleTop = true
+            }
         }
     }
     /** Tap lagu dari Home/Search: antrean = lagu-lagu daftar itu; tap item lain = rute detail. */
@@ -247,6 +276,9 @@ fun MusicTodayNavGraph(
             LibraryScreen(
                 viewModel = viewModel,
                 onSongClick = onPlaySong,
+                // C8: sebelumnya tidak diteruskan (default {}) sehingga tap
+                // playlist lokal mati total — kini buka detail lokal.
+                onPlaylistClick = { id -> navController.navigate(Routes.localPlaylist(id)) },
             )
         }
         composable(
@@ -296,6 +328,54 @@ fun MusicTodayNavGraph(
             PlaylistScreen(
                 viewModel = viewModel,
                 onPlaySong = onPlaySong,
+                onBack = onBack,
+            )
+        }
+        composable(
+            route = Routes.LOCAL_PLAYLIST,
+            arguments = listOf(navArgument("id") { type = NavType.LongType }),
+        ) { backStackEntry ->
+            val context = LocalContext.current
+            val libraryRepository = remember(context) {
+                LibraryRepository(MusicDatabase.getInstance(context))
+            }
+            val id = backStackEntry.arguments?.getLong("id") ?: -1L
+            val viewModel: LocalPlaylistViewModel = viewModel(
+                factory = viewModelFactory {
+                    initializer { LocalPlaylistViewModel(libraryRepository, id) }
+                },
+            )
+            LocalPlaylistScreen(
+                viewModel = viewModel,
+                onPlaySong = onPlaySong,
+                onBack = onBack,
+                // Setelah hapus: Library di bawah memakai ViewModel lama
+                // (tidak refresh saat kembali), jadi buat ulang destinasi
+                // Library supaya daftar termuat segar tanpa playlist itu.
+                onDeleted = {
+                    navController.navigate(Routes.LIBRARY) {
+                        popUpTo(Routes.LIBRARY) { inclusive = true }
+                    }
+                },
+            )
+        }
+        composable(Routes.MOODS) {
+            // C10: MoodsScreen + MoodsViewModel sudah jadi sejak Task 5B
+            // (beserta tesnya) tapi TIDAK PERNAH punya rute — layar mati
+            // yang tak bisa dicapai dari mana pun. Didaftarkan di sini dan
+            // diberi tab di BottomNavBar (MainActivity).
+            val viewModel: MoodsViewModel = viewModel(
+                factory = viewModelFactory {
+                    initializer { MoodsViewModel(repository) }
+                },
+            )
+            MoodsScreen(
+                viewModel = viewModel,
+                // Section mood tidak membawa daftar antrean ke callback
+                // (hanya MusicItem), jadi tap lagu memakai navigateToItem:
+                // lagu tetap diputar (autoplay via songId, antrean kosong),
+                // hanya tanpa antrean daftar/next seperti Home/Search.
+                onItemClick = { item -> navigateToItem(navController, item, onSongOpened) },
                 onBack = onBack,
             )
         }

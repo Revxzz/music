@@ -3,7 +3,6 @@ package com.musictoday
 import android.content.ComponentName
 import android.content.Intent
 import android.os.Bundle
-import android.os.SystemClock
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -110,6 +109,18 @@ class NowPlayingState {
  */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Splash berbasis tema (worker F3, 2026-12-22): MainActivity
+        // dideklarasikan di manifest dengan Theme.MusicToday.Splash
+        // (starting window teal + play putih). Kembalikan ke tema
+        // aplikasi SEBELUM super.onCreate supaya latar splash tidak
+        // menetap sebagai latar activity. Splash hilang otomatis saat
+        // frame pertama tergambar — tanpa delay buatan, tanpa
+        // installSplashScreen (library core-splashscreen belum ada;
+        // usulan penambahannya ada di
+        // docs/analysis/SPLASH-F3-2026-12-22.md). Sinyal "konten siap"
+        // tetap reportFullyDrawn() di HomeScreen (worker D4, TTFD),
+        // bukan splash ini (TTID).
+        setTheme(R.style.Theme_MusicToday)
         super.onCreate(savedInstanceState)
         // Cold start (COLDSTART-RAM.md §2.2): JANGAN startService di sini.
         // Dulu `startService(PlaybackService)` dipanggil sebelum
@@ -127,20 +138,8 @@ class MainActivity : ComponentActivity() {
                 val app = context.applicationContext as MusicTodayApp
                 val repository = app.musicRepository
                 // SATU mesin playback bersama (milik PlaybackService).
-                // Cold start GILA (COLDSTART-RAM.md §8, butir 2): stempel
-                // waktu `getEngine()` — `ExoPlayer.Builder.build()` di
-                // komposisi pertama. Ini Log.d SEMENTARA untuk batch ukur
-                // (§5.4): pisahkan porsi engine vs `PlaybackService.onCreate`
-                // sebelum ada yang mengubah NavGraph. Hapus sebelum rilis.
                 val playerRepository = remember {
-                    val engineStartMs = SystemClock.elapsedRealtime()
-                    PlaybackService.getEngine(context).repository.also {
-                        Log.d(
-                            "ColdStart",
-                            "getEngine komposisi pertama: " +
-                                "${SystemClock.elapsedRealtime() - engineStartMs} ms",
-                        )
-                    }
+                    PlaybackService.getEngine(context).repository
                 }
                 val nowPlaying = remember { NowPlayingState() }
                 // Fix Pass 3 item 3: sinyal STATE_ENDED dari ExoPlayer untuk
@@ -276,9 +275,13 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     onClick = {
+                                        // C10: launchSingleTop — tap MiniPlayer
+                                        // berulang tidak menumpuk player yang sama.
                                         navController.navigate(
                                             Routes.player(songId, nowPlaying.coverUrl),
-                                        )
+                                        ) {
+                                            launchSingleTop = true
+                                        }
                                     },
                                 )
                             }
@@ -300,7 +303,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** Bar navigasi bawah minimal: Beranda, Cari, dan Library (tanpa ikon, tanpa dependensi baru). */
+/** Bar navigasi bawah minimal: Beranda, Cari, Library, dan Mood (tanpa ikon, tanpa dependensi baru). */
 @Composable
 private fun BottomNavBar(navController: androidx.navigation.NavHostController) {
     val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -338,6 +341,21 @@ private fun BottomNavBar(navController: androidx.navigation.NavHostController) {
                 selected = currentDestination?.hierarchy?.any { it.route == Routes.LIBRARY } == true,
                 onClick = {
                     navController.navigate(Routes.LIBRARY) {
+                        popUpTo(navController.graph.findStartDestination().id) {
+                            saveState = true
+                        }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                },
+            )
+            // C10: tab Mood — rute "moods" sudah didaftarkan di NavGraph;
+            // pola sama dengan tab lain (popUpTo + saveState/restoreState).
+            BottomNavItem(
+                label = "Mood",
+                selected = currentDestination?.hierarchy?.any { it.route == Routes.MOODS } == true,
+                onClick = {
+                    navController.navigate(Routes.MOODS) {
                         popUpTo(navController.graph.findStartDestination().id) {
                             saveState = true
                         }

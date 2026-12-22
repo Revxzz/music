@@ -1,8 +1,13 @@
 package com.musictoday.player
 
+import android.net.Uri
 import android.util.Log
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player as Media3Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -92,7 +97,7 @@ class PlaybackService : MediaSessionService() {
         // diteruskan sesi langsung ke Player, dan satu-satunya intersepsi
         // adalah onAddMediaItems (play-by-mediaId) + ForwardingPlayer
         // (pause/stop). setCallback hanya menerima satu argumen.
-        val sessionPlayer = SessionPlayer(player, repository) { stopSelf() }
+        val sessionPlayer = SessionPlayer(player, repository, executor) { stopSelf() }
         // Perbaikan crash-on-launch APK v3 (2026-12-22): bila build
         // MediaSession gagal (mis. perangkat/ROM menolak sesi), service
         // TIDAK BOLEH membunuh aplikasi — lanjut tanpa media session
@@ -177,7 +182,26 @@ class PlaybackService : MediaSessionService() {
                 val audioSource = audioSourceFactory?.invoke()
                     ?: app?.audioSource
                     ?: com.musictoday.rust.RustAudioSource()
-                val player = ExoPlayer.Builder(appContext).build()
+                // C12 (2026-12-22) — BUG audio focus: sebelumnya
+                // `ExoPlayer.Builder(appContext).build()` tanpa
+                // setAudioAttributes, dan default Media3 adalah
+                // handleAudioFocus=false: musik aplikasi TIDAK pernah
+                // meminta audio focus — telepon / navigasi / pemutar lain
+                // berbunyi bersamaan di atas lagu, dan cabut headset
+                // tidak menjeda. Sekarang focus ditangani ExoPlayer
+                // (pause saat hilang permanen/sementara, ducking saat
+                // TRANSIENT_CAN_DUCK) + pause saat output jadi noisy
+                // (headset dicabut / Bluetooth putus).
+                val player = ExoPlayer.Builder(appContext)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(C.USAGE_MEDIA)
+                            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                            .build(),
+                        /* handleAudioFocus = */ true,
+                    )
+                    .setHandleAudioBecomingNoisy(true)
+                    .build()
                 val repository = PlayerRepository(
                     audioSource = audioSource,
                     player = ExoPlayerPlayer(player),
@@ -204,6 +228,29 @@ class PlaybackService : MediaSessionService() {
                         }
                     },
                 )
+                // C12 (2026-12-22) — pasangan perbaikan audio focus:
+                // AudioFocusManager / becoming-noisy milik ExoPlayer
+                // menjeda player MENTAH (internal), melewati pembungkus
+                // SessionPlayer — tanpa sinkronisasi ini,
+                // `repository.playing` tertinggal true sementara audio
+                // diam (MiniPlayer menampilkan "memutar", dan
+                // playNowAsync bisa memutar ulang lagu dari awal).
+                // Sinkronisasi idempotent (kelas yang sama dengan B2):
+                // pause() dari jalur sesi manapun sudah memanggil
+                // repository.pause(); pemanggilan ganda di sini no-op.
+                // Tidak ada rekursi: repository.pause() memanggil
+                // ExoPlayerPlayer.pause() (exoPlayer mentah), dan
+                // onPlayWhenReadyChanged hanya ditembak saat nilainya
+                // benar-benar berubah.
+                player.addListener(object : Media3Player.Listener {
+                    override fun onPlayWhenReadyChanged(
+                        playWhenReady: Boolean,
+                        reason: Int,
+                    ) {
+                        if (playWhenReady) repository.markPlayingFromSession()
+                        else repository.pause()
+                    }
+                })
                 return PlaybackEngine(player, repository).also { engine = it }
             }
         }
@@ -225,6 +272,27 @@ class PlaybackService : MediaSessionService() {
     private class ExoPlayerPlayer(private val exoPlayer: ExoPlayer) : Player {
         override fun setMediaUrl(url: String) {
             exoPlayer.setMediaItem(MediaItem.fromUri(url))
+            exoPlayer.prepare()
+        }
+
+        /**
+         * C12 (2026-12-22): MediaItem membawa mediaId + MediaMetadata
+         * (judul/artis/cover) — sebelumnya `MediaItem.fromUri(url)`
+         * tanpa metadata, sehingga notifikasi media / lock screen /
+         * Android Auto tidak menampilkan judul lagu. `metadata` null
+         * = perilaku lama (tanpa metadata).
+         */
+        override fun setMediaUrl(url: String, metadata: TrackMeta?) {
+            if (metadata == null) {
+                setMediaUrl(url)
+                return
+            }
+            val item = MediaItem.Builder()
+                .setUri(url)
+                .setMediaId(metadata.id)
+                .setMediaMetadata(metadata.toMediaMetadata())
+                .build()
+            exoPlayer.setMediaItem(item)
             exoPlayer.prepare()
         }
 
@@ -323,12 +391,21 @@ class PlaybackService : MediaSessionService() {
          * Resolve satu item: mediaId yang tidak kosong dan belum punya
          * URI playable dianggap songId → ambil stream-nya; item yang
          * sudah punya URI, atau tanpa mediaId, diteruskan apa adanya.
+         *
+         * C12 (2026-12-22): item ter-resolve juga membawa MediaMetadata
+         * dari [PlayerRepository.currentTrackMeta] (diisi
+         * [PlayerRepository.resolveStreamForSession] dari StreamInfo) —
+         * sebelumnya hanya URI yang dipasang, jadi notifikasi / lock
+         * screen / Android Auto tidak menampilkan judul saat lagu
+         * dimulai dari sesi (mis. perintah suara / Auto).
          */
         private fun resolveMediaItem(item: MediaItem): MediaItem {
             val songId = item.mediaId
             if (songId.isBlank() || item.localConfiguration?.uri != null) return item
             val stream = repository.resolveStreamForSession(songId)
-            return item.buildUpon().setUri(stream.url).build()
+            val builder = item.buildUpon().setUri(stream.url)
+            repository.currentTrackMeta?.let { builder.setMediaMetadata(it.toMediaMetadata()) }
+            return builder.build()
         }
     }
 
@@ -363,8 +440,52 @@ class PlaybackService : MediaSessionService() {
     private class SessionPlayer(
         player: ExoPlayer,
         private val repository: PlayerRepository,
+        private val queueExecutor: ExecutorService,
         private val stopService: () -> Unit = {},
     ) : ForwardingPlayer(player) {
+        /**
+         * C12 (2026-12-22) — BUG tombol next/prev notifikasi: timeline
+         * ExoPlayer hanya memegang SATU item (antrean hidup di
+         * repository, bukan di player), jadi
+         * `COMMAND_SEEK_TO_NEXT/PREVIOUS_MEDIA_ITEM` tidak pernah
+         * tersedia dan `DefaultMediaNotificationProvider` tidak
+         * menampilkan tombol next/prev sama sekali. Di sini command
+         * itu diiklankan bila antrean repository punya lagu berikut /
+         * sebelumnya (`peekNextId`/`peekPreviousId` murni — tanpa
+         * jaringan, aman dipanggil dari thread manapun). Catatan:
+         * ketersediaan ini dibaca ulang sesi tiap perubahan state
+         * player; perubahan antrean saat paused baru tercermin di
+         * notifikasi pada perubahan state berikutnya — menekan tombol
+         * yang sudah basi tetap aman (`repository.next()` null = no-op).
+         */
+        override val availableCommands: Media3Player.Commands
+            get() = super.availableCommands.buildUpon()
+                .addIf(
+                    Media3Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                    repository.peekNextId() != null,
+                )
+                .addIf(
+                    Media3Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                    repository.peekPreviousId() != null,
+                )
+                .build()
+
+        /**
+         * C12: next/prev dari notifikasi / media key / Android Auto
+         * dirutekan ke antrean repository — `super` sengaja TIDAK
+         * dipanggil (timeline 1 item: seekToNextMediaItem bawaan
+         * no-op). Dijalankan di [queueExecutor] (bukan main thread):
+         * `repository.next()`/`previous()` melakukan fetch jaringan
+         * blocking di dalam `play()`; di main thread = ANR.
+         */
+        override fun seekToNextMediaItem() {
+            queueExecutor.execute { repository.next() }
+        }
+
+        override fun seekToPreviousMediaItem() {
+            queueExecutor.execute { repository.previous() }
+        }
+
         override fun play() {
             // BUG-SWEEP-A #B2: resume tanpa mediaId (tombol play
             // notifikasi / media key / controller) tidak melewati
@@ -410,3 +531,15 @@ class PlaybackService : MediaSessionService() {
         }
     }
 }
+
+/**
+ * C12 (2026-12-22): [TrackMeta] (pure Kotlin, tanpa Android) →
+ * `MediaMetadata` Media3 untuk MediaItem. Field kosong dilewati
+ * supaya metadata tidak menampilkan judul/artis blank.
+ */
+private fun TrackMeta.toMediaMetadata(): MediaMetadata =
+    MediaMetadata.Builder().apply {
+        if (title.isNotBlank()) setTitle(title)
+        if (artist.isNotBlank()) setArtist(artist)
+        artworkUri?.takeIf { it.isNotBlank() }?.let { setArtworkUri(Uri.parse(it)) }
+    }.build()

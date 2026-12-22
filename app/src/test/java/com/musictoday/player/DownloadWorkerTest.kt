@@ -24,6 +24,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import java.io.File
+import java.io.IOException
 
 /**
  * Tes DownloadWorker (perbaikan I8 — sebelumnya 0 tes).
@@ -252,6 +253,27 @@ class DownloadWorkerTest {
         assertTrue(result is ListenableWorker.Result.Failure)
         assertFalse(file.exists())
         assertEquals(DownloadStatus.FAILED, db.downloadDao().getBySongId(SONG_ID)?.status)
+    }
+
+    @Test
+    fun doWork_ioException_retryDanParsialTetapAda() = runBlocking {
+        // C5-2: jaringan putus di tengah unduhan (IOException dari OkHttp)
+        // — worker harus Result.retry() (bukan FAILED) dan file parsial
+        // dipertahankan untuk resume di percobaan berikut; baris DB tetap
+        // DOWNLOADING, bukan FAILED.
+        val file = targetFile().apply {
+            parentFile?.mkdirs()
+            writeBytes(partialBytes)
+        }
+        val client = OkHttpClient.Builder()
+            .addInterceptor { throw IOException("jaringan putus") }
+            .build()
+        val result = buildWorker(client).doWork()
+
+        assertTrue(result is ListenableWorker.Result.Retry)
+        assertTrue(file.exists())
+        assertEquals(partialBytes.toList(), file.readBytes().toList())
+        assertEquals(DownloadStatus.DOWNLOADING, db.downloadDao().getBySongId(SONG_ID)?.status)
     }
 
     companion object {

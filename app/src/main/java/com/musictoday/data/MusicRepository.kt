@@ -87,6 +87,14 @@ fun parseLrc(raw: String): List<LyricsLine> {
             val min = minutes.toLongOrNull() ?: break
             val sec = seconds.toIntOrNull() ?: break
             if (sec >= 60) break
+            // A8 (triase tes 2026-12-22): `min * 60_000` bisa meluap Long
+            // untuk menit 15 digit (mis. "[999999999999999:00]" jadi
+            // timeMs NEGATIF, bukan baris dilewati) — menit yang hasil
+            // akhirnya tak muat di Long diperlakukan seperti tag tak valid.
+            // Batas eksak: min terbesar yang masih muat beserta detik +
+            // fraksi maksimum (59_999 ms) adalah
+            // (Long.MAX_VALUE - 59_999) / 60_000 = 153722867280911.
+            if (min > (Long.MAX_VALUE - 59_999L) / 60_000L) break
             val fractionMs = when (fraction.length) {
                 0 -> 0
                 1 -> (fraction.toIntOrNull() ?: break) * 100

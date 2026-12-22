@@ -2,7 +2,6 @@ package com.musictoday
 
 import android.app.Application
 import android.content.Context
-import android.os.SystemClock
 import android.util.Log
 import androidx.work.Configuration
 import com.musictoday.data.AlbumDetail
@@ -98,8 +97,61 @@ class MusicTodayApp : Application(), Configuration.Provider {
     lateinit var audioSource: AudioSource
         private set
 
-    /** Provider unduhan nyata (I6) di atas [sharedCore]; bisa diganti di tes. */
-    lateinit var downloadUrlProvider: DownloadUrlProvider
+    /**
+     * Provider unduhan nyata (I6) di atas [sharedCore]; bisa diganti di tes.
+     *
+     * D2 lazy-init (2026-12-22): TIDAK dibangun di [onCreate] — dibangun
+     * malas saat pertama dibaca ([buildDownloadUrlProvider]). Satu-satunya
+     * pembaca adalah [workManagerConfiguration], yang baru dievaluasi
+     * saat WorkManager pertama diinisialisasi (dari
+     * `DownloadWorker.enqueue`, jauh setelah start — pengguna menekan
+     * unduh). Jadi provider ini tidak pernah berada di jalur kritis
+     * cold start, dan penundaan tidak mengubah perilaku apa pun:
+     * sebelum perubahan ini pun ia tidak pernah dipakai sebelum
+     * WorkManager init.
+     *
+     * Kenapa aman bila dipakai "sebelum init":
+     * - Getter membangunnya dari [sharedCore] yang SUDAH final di
+     *   [onCreate] (atau varian terdegradasi bila core gagal) — tidak
+     *   ada jalur baca sebelum `onCreate` selesai, karena
+     *   `workManagerConfiguration` hanya dipanggil WorkManager setelah
+     *   `onCreate` (auto-init dimatikan di manifest).
+     * - Bila core gagal (mode terdegradasi), getter membangun
+     *   [UnavailableDownloadUrlProvider] — sama seperti sebelumnya,
+     *   `getDownloadUrl` melempar `IllegalStateException` yang
+     *   ditangkap `DownloadWorker.doWork` → `Result.failure()`.
+     * - Konstruktor `RustDownloadUrlProvider` sendiri trivial (hanya
+     *   menyimpan referensi core) — keuntungan waktu yang dipindah
+     *   dari `onCreate` praktis nol; nilai perubahan ini struktural:
+     *   `onCreate` kini hanya berisi yang dibutuhkan frame pertama /
+     *   pemutaran pertama, dan tidak ada lagi objek jalur-unduhan yang
+     *   dibangun di setiap cold start.
+     * - Setter dipertahankan (seam tes): tes boleh mengganti provider
+     *   seperti sebelumnya; setter/getter disinkronkan supaya
+     *   pembacaan pertama dari thread mana pun hanya membangun satu
+     *   instance.
+     */
+    var downloadUrlProvider: DownloadUrlProvider
+        get() = synchronized(this) {
+            downloadUrlProviderBacking ?: buildDownloadUrlProvider().also {
+                downloadUrlProviderBacking = it
+            }
+        }
+        set(value) {
+            synchronized(this) { downloadUrlProviderBacking = value }
+        }
+
+    private var downloadUrlProviderBacking: DownloadUrlProvider? = null
+
+    /**
+     * Bangun [downloadUrlProvider] dari [sharedCore] yang sudah dibuat
+     * di [onCreate] (atau varian terdegradasi bila core gagal).
+     * Dipanggil sekali, saat [downloadUrlProvider] pertama dibaca.
+     */
+    private fun buildDownloadUrlProvider(): DownloadUrlProvider {
+        val core = sharedCore
+        return if (core != null) RustDownloadUrlProvider(core) else UnavailableDownloadUrlProvider
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -116,13 +168,6 @@ class MusicTodayApp : Application(), Configuration.Provider {
         // core ke background butuh kontrak "core belum siap" di
         // NavGraph/ViewModel — di luar cakupan worker ini; lihat
         // COLDSTART-RAM.md §3 (kerja blocking tersisa).
-        // Cold start GILA (COLDSTART-RAM.md §8, butir 1): stempel waktu
-        // `createSharedCore()` — JNA memuat `.so` + `YtapiClient::new()`
-        // + `FileCache::new()` di main thread (lihat komentar di atas).
-        // Ini Log.d SEMENTARA untuk batch ukur (§5.4): bila angkanya
-        // < 100 ms di HP 2 GB, async-init core TIDAK dikerjakan
-        // (kompleksitas tidak sebanding). Hapus sebelum rilis.
-        val coreInitStartMs = SystemClock.elapsedRealtime()
         // Perbaikan crash-on-launch APK v3 (2026-12-22): konstruksi core
         // bisa melempar java.lang.Error (UnsatisfiedLinkError /
         // ExceptionInInitializerError / NoClassDefFoundError dari pemuatan
@@ -147,16 +192,19 @@ class MusicTodayApp : Application(), Configuration.Provider {
         }
         sharedCore = core
         isCoreAvailable = core != null
-        Log.d(
-            "ColdStart",
-            "createSharedCore: ${SystemClock.elapsedRealtime() - coreInitStartMs} ms",
-        )
         if (core != null) {
             musicRepository = RustMusicRepository(core)
             audioSource = RustAudioSource(core)
-            downloadUrlProvider = RustDownloadUrlProvider(core)
+            // D2 lazy-init (2026-12-22): downloadUrlProvider TIDAK
+            // dibangun di sini — lihat getter-nya: ia baru dibangun
+            // saat pertama dibaca (oleh workManagerConfiguration, dari
+            // DownloadWorker.enqueue). musicRepository/audioSource
+            // TETAP eager: keduanya dibaca sinkron MainActivity di
+            // komposisi pertama, jadi menundanya hanya memindahkan
+            // blokir yang sama + berisiko lateinit crash / instance
+            // MusicToday kedua dari fallback getEngine (F1/F4).
         } else {
-            // Mode terdegradasi: ketiga konsumen tetap terisi (lateinit
+            // Mode terdegradasi: kedua konsumen tetap terisi (lateinit
             // terpenuhi) dengan implementasi yang melempar
             // IllegalStateException — sebuah Exception biasa, jadi semua
             // pemanggil yang sudah ada (Home/Search/Detail/Player/
@@ -164,10 +212,11 @@ class MusicTodayApp : Application(), Configuration.Provider {
             // DownloadWorker.doWork) menangkapnya dan menampilkan state
             // Error / Result.failure, bukan crash. Tidak ada stub yang
             // mengembalikan data palsu: layar menampilkan error yang
-            // jujur + tombol coba lagi.
+            // jujur + tombol coba lagi. downloadUrlProvider terdegradasi
+            // ([UnavailableDownloadUrlProvider]) dibangun malas oleh
+            // getter-nya dari sharedCore == null.
             musicRepository = UnavailableMusicRepository
             audioSource = UnavailableAudioSource
-            downloadUrlProvider = UnavailableDownloadUrlProvider
         }
         PlaybackService.audioSourceFactory = { audioSource }
     }
@@ -207,11 +256,14 @@ class MusicTodayApp : Application(), Configuration.Provider {
     }
 
     /**
-     * FR3-04: getter ini membaca [downloadUrlProvider] yang baru diisi di
-     * [onCreate]. Aman karena auto-init WorkManager dimatikan di manifest
-     * (androidx.startup.InitializationProvider di-remove): WorkManager baru
-     * diinisialisasi saat getInstance() pertama dipanggil, setelah onCreate().
-     * Jangan aktifkan lagi auto-init tanpa mengubah getter ini.
+     * FR3-04: getter ini membaca [downloadUrlProvider] — sejak D2
+     * lazy-init (2026-12-22) provider itu dibangun malas saat pertama
+     * dibaca, jadi pembacaan di sini JUGA membangunnya (dari
+     * [sharedCore] yang sudah final di [onCreate]). Aman karena
+     * auto-init WorkManager dimatikan di manifest
+     * (androidx.startup.InitializationProvider di-remove): WorkManager
+     * baru diinisialisasi saat getInstance() pertama dipanggil, setelah
+     * onCreate(). Jangan aktifkan lagi auto-init tanpa mengubah getter ini.
      */
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()

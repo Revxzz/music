@@ -326,22 +326,34 @@ pub struct DownloadInfo {
 }
 
 /// Pick the frugal audio default from a download/v3 format list:
-/// audio-only Opus 71 kbps; else the nearest Opus audio-only bitrate;
-/// else any audio-only format; else the first format; None when empty.
+/// audio-only Opus [`DEFAULT_DOWNLOAD_BITRATE_KBPS`] kbps; else the
+/// nearest Opus audio-only bitrate; else any audio-only format; else
+/// the first format; None when empty.
+///
+/// C9 (2026-12-22): bitrate default dulunya literal `71` di dua tempat
+/// dalam fungsi ini — satu sumber kebenaran di sini, supaya perubahan
+/// kebijakan hemat tidak bisa separuh jalan.
+pub const DEFAULT_DOWNLOAD_BITRATE_KBPS: u32 = 71;
+
 pub fn select_audio_format(formats: &[DownloadFormat]) -> Option<DownloadFormat> {
     if formats.is_empty() {
         return None;
     }
-    if let Some(f) = formats
-        .iter()
-        .find(|f| f.kind == "audio-only" && f.extension == "opus" && f.bitrate_kbps == Some(71))
-    {
+    if let Some(f) = formats.iter().find(|f| {
+        f.kind == "audio-only"
+            && f.extension == "opus"
+            && f.bitrate_kbps == Some(DEFAULT_DOWNLOAD_BITRATE_KBPS)
+    }) {
         return Some(f.clone());
     }
     if let Some(f) = formats
         .iter()
         .filter(|f| f.kind == "audio-only" && f.extension == "opus")
-        .min_by_key(|f| f.bitrate_kbps.unwrap_or(u32::MAX).abs_diff(71))
+        .min_by_key(|f| {
+            f.bitrate_kbps
+                .unwrap_or(u32::MAX)
+                .abs_diff(DEFAULT_DOWNLOAD_BITRATE_KBPS)
+        })
     {
         return Some(f.clone());
     }

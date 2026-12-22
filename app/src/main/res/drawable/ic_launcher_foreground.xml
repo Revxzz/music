@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- PLACEHOLDER — JANGAN ANGGAP FINAL.
+     Segitiga play putih sementara, meniru ikon lama, agar struktur adaptive
+     icon bisa diverifikasi sebelum logo baru siap. Worker F2 (logo baru)
+     HARUS mengganti file ini dengan foreground final; struktur adaptive icon
+     di res/mipmap-anydpi-v26/ tidak perlu diubah saat penggantian itu.
+     Segitiga digambar di dalam safe zone 66dp (tengah 108dp viewport)
+     supaya tidak terpotong mask launcher apa pun. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M44,34 L44,74 L74,54 Z" />
+</vector>

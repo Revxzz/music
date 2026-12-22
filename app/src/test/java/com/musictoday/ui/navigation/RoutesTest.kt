@@ -83,6 +83,20 @@ class RoutesTest {
     }
 
     @Test
+    fun `rute player meng-encode songId yang mengandung slash`() {
+        // C10: B1-16 hanya meng-encode id artist/album/playlist; songId
+        // mentah di segmen path memecah rute bila mengandung '/'.
+        assertEquals("player/abc%2F123", Routes.player("abc/123"))
+        assertEquals("lyrics/abc%2F123?artist=&title=", Routes.lyrics("abc/123"))
+    }
+
+    @Test
+    fun `rute moods terdaftar`() {
+        // C10: MoodsScreen sudah jadi sejak Task 5B tapi tak punya rute.
+        assertEquals("moods", Routes.MOODS)
+    }
+
+    @Test
     fun `routeForItem artis album playlist ke rute detail`() {
         assertEquals("artist/UC1", routeForItem(item("artist", "UC1")))
         assertEquals("album/MP1", routeForItem(item("album", "MP1")))

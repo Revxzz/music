@@ -7,6 +7,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +38,9 @@ class PlaylistViewModel(
 
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
 
+    /** Pemuatan yang sedang berjalan (single-flight, lihat load()). */
+    private var loadJob: Job? = null
+
     private val _uiState = MutableStateFlow<PlaylistUiState>(PlaylistUiState.Loading)
     val uiState: StateFlow<PlaylistUiState> = _uiState.asStateFlow()
 
@@ -45,7 +49,15 @@ class PlaylistViewModel(
     }
 
     fun load() {
-        scope.launch {
+        // Single-flight (audit tes 2026-12-22): load() bersifat publik
+        // dan retry() memanggilnya, jadi dua pemuatan bisa jalan
+        // bersamaan; tanpa pembatalan, respons lama yang selesai
+        // belakangan akan menimpa hasil terbaru. Di UI retry hanya
+        // tampil saat Error (pemuatan lama sudah selesai), tapi
+        // penjagaan ini membuat perilaku ViewModel benar apa pun
+        // pemanggilnya. Pembatalan bukan error (diteruskan ulang).
+        loadJob?.cancel()
+        loadJob = scope.launch {
             _uiState.value = PlaylistUiState.Loading
             try {
                 val playlist = repository.playlist(playlistId)

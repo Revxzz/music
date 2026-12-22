@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Warna splash screen (worker F3, 2026-12-22).
+     `splash_background` = warna dominan ikon launcher generik
+     (diukur dari mipmap-xxxhdpi/ic_launcher.png: 30.968 px dari
+     36.864 px = #0D9488, teal-600), supaya splash menyambung mulus
+     dengan ikon launcher. Bila logo baru worker F2 / adaptive icon
+     worker F1 mendarat dengan palet berbeda, ubah nilai di sini —
+     semua referensi splash memakai nama ini, bukan nilai mentah. -->
+<resources>
+    <color name="splash_background">#0D9488</color>
+    <color name="splash_icon">#FFFFFF</color>
+</resources>

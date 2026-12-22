@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.musictoday.data.MusicRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,9 +50,10 @@ enum class SearchFilter(val label: String, val apiValue: String?) {
  * memanggil API; ganti filter memicu pencarian ulang dengan query yang
  * sama. Query kosong tidak memanggil repository.
  *
- * Pencarian memakai `collectLatest`: saat query/filter berubah, pencarian
- * yang sedang berjalan dibatalkan (mid-flight) dan pencarian baru dimulai
- * dengan state [SearchUiState.Loading], sehingga hasil basi tidak pernah
+ * Pencarian memakai `collectLatest` + [runSearch] single-flight: saat
+ * query/filter berubah (atau retry dipanggil), pencarian yang sedang
+ * berjalan dibatalkan (mid-flight) dan pencarian baru dimulai dengan
+ * state [SearchUiState.Loading], sehingga hasil basi tidak pernah
  * menimpa hasil terbaru.
  */
 @OptIn(FlowPreview::class)
@@ -79,10 +81,24 @@ class SearchViewModel(
                 filterFlow,
             ) { query, filter -> query to filter }
                 .collectLatest { (query, filter) ->
+                    // BUG (audit C3 2026-12-22): `combine` memakai query
+                    // hasil debounce, tapi `filterFlow` tidak di-debounce:
+                    // filter yang diganti selagi query baru masih dalam
+                    // jendela debounce memicu pencarian dengan query
+                    // basi (query mentah terbaru belum lolos debounce) —
+                    // panggilan API boros + kedip Loading + hasil yang
+                    // langsung dibuang begitu pencarian query terbaru
+                    // jalan. Lewati emisi basi ini; emisi debounce
+                    // berikutnya membawa query terbaru + filter baru.
+                    if (query != queryFlow.value) return@collectLatest
                     if (query.isBlank()) {
+                        // Query dihapus saat pencarian berjalan: batalkan
+                        // pencarian itu, kalau tidak hasilnya akan muncul
+                        // belakangan dan menimpa Idle.
+                        searchJob?.cancel()
                         _uiState.value = SearchUiState.Idle
                     } else {
-                        search(query.trim(), filter)
+                        runSearch(query.trim(), filter)
                     }
                 }
         }
@@ -102,8 +118,28 @@ class SearchViewModel(
     fun retry() {
         val currentQuery = _query.value
         if (currentQuery.isBlank()) return
-        viewModelScope.launch {
-            search(currentQuery.trim(), _selectedFilter.value)
+        runSearch(currentQuery.trim(), _selectedFilter.value)
+    }
+
+    /**
+     * Jalur tunggal pencarian (dipakai collectLatest DAN retry()).
+     *
+     * BUG (audit tes 2026-12-22): retry() dulu meluncurkan coroutine
+     * sendiri di luar collectLatest, sehingga pencarian retry bisa jalan
+     * bersamaan dengan pencarian dari ketikan/filter baru — dan bila
+     * retry (query lama, lambat) selesai belakangan, hasilnya menimpa
+     * hasil terbaru, melanggar janji "hasil basi tidak pernah menimpa
+     * hasil terbaru". Di sini pencarian lama selalu dibatalkan dulu
+     * (single-flight); pembatalan bukan error (diteruskan ulang oleh
+     * search(), dan guard ensureActive menahan hasil dari repository
+     * yang tidak kooperatif terhadap pembatalan).
+     */
+    private var searchJob: Job? = null
+
+    private fun runSearch(query: String, filter: SearchFilter) {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            search(query, filter)
         }
     }
 

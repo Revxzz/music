@@ -17,6 +17,14 @@ package com.musictoday.player
  *   Sejak 2026-12-21 ytapi (SnapYT) mengembalikan `itag: null` —
  *   nilainya 0 bila server tidak melaporkan itag; 0 hanya penanda
  *   "tidak ada itag", bukan itag YouTube yang valid.
+ * - `title` / `artist` adalah metadata lagu dari `SongStream` (C12,
+ *   2026-12-22): dipakai [PlayerRepository] untuk mengisi
+ *   `MediaMetadata` di MediaItem, supaya notifikasi media / lock screen
+ *   / Android Auto menampilkan judul + artis saat lagu berganti.
+ *   Keduanya boleh kosong (`""`) bila sumber tidak melaporkannya —
+ *   pemutar tetap jalan, hanya metadata yang tidak ditampilkan.
+ *   Default `""` supaya konstruksi lama (`StreamInfo(url, expires, itag)`)
+ *   tetap kompilasi.
  *
  * Catatan: guard validasi TIDAK diletakkan di konstruktor data class ini
  * dengan sengaja — tes `PlayerRepositoryTest.play_urlKosong_...` membangun
@@ -24,7 +32,13 @@ package com.musictoday.player
  * Validasi dilakukan di [AudioSource.getAudioValidated] dan di pemakai
  * (`PlayerRepository.play`), bukan di konstruktor.
  */
-data class StreamInfo(val url: String, val expiresInSeconds: Long, val itag: Int)
+data class StreamInfo(
+    val url: String,
+    val expiresInSeconds: Long,
+    val itag: Int,
+    val title: String = "",
+    val artist: String = "",
+)
 
 /**
  * Sumber URL stream audio. Blocking; boleh throw exception bila API gagal

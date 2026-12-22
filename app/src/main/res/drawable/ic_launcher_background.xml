@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive icon background: solid teal #0D9488, warna yang sama dengan
+     ikon launcher lama (kotak teal). Dibuat worker F1 (struktur adaptive icon).
+     Latar polos agar aman di semua mask launcher (lingkaran, squircle, dst). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#0D9488"
+        android:pathData="M0,0h108v108h-108z" />
+</vector>

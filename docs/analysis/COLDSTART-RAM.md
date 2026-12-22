@@ -298,9 +298,15 @@ untuk memverifikasi pass ini:
 
 - `LaunchedEffect(uiState)` di `HomeScreen`: saat `uiState` pertama kali
   keluar dari `Loading` (jadi `Success` / `Empty` / `Error` — konten
-  pertama yang dilihat pengguna), panggil
+  pertama yang dilihat pengguna), tunggu satu frame lewat
+  `withFrameNanos { }` lalu panggil
   `(context as? Activity)?.reportFullyDrawn()`, sekali saja per proses
-  (guard `remember { mutableStateOf(false) }`).
+  (guard `remember { mutableStateOf(false) }`). Tanpa tunggu frame,
+  `LaunchedEffect` jalan setelah rekomposisi commit tapi sebelum frame
+  berisi konten itu digambar — sinyal mendahului gambar sampai satu
+  frame (D4, gelombang 50 agent, 2026-12-22). Thumbnail sengaja tidak
+  ditunggu (placeholder sudah tampil; menunggu gambar jaringan membuat
+  TTFD tak terbatas jaringan).
 - **Kenapa aman:** `reportFullyDrawn()` adalah API framework murni sinyal
   pengukuran — tidak mengubah tampilan, navigasi, atau perilaku apa pun.
   Tidak ada dependensi baru, tidak ada perubahan tema/manifest, tidak ada
@@ -472,3 +478,34 @@ untuk memverifikasi pass ini:
       di 3 file Kotlin + §8 dokumen ini.
 - [ ] Kompilasi Kotlin — **TIDAK DAPAT DILAKUKAN** (Gradle dilarang/rusak di VM ini).
 - [ ] Pengukuran cold start / RAM — **TIDAK DAPAT DILAKUKAN** (tidak ada perangkat/emulator).
+
+### 8.8 D2 lazy-init `downloadUrlProvider` — gelombang 50 agent (2026-12-22)
+
+- **Yang ditunda:** konstruksi `downloadUrlProvider` di `MusicTodayApp.onCreate`
+  → dibangun malas saat pertama dibaca (getter + `buildDownloadUrlProvider()`,
+  disinkronkan; setter seam tes dipertahankan).
+- **Justifikasi:** satu-satunya pembaca adalah `workManagerConfiguration`,
+  yang baru dievaluasi saat WorkManager pertama diinisialisasi (dari
+  `DownloadWorker.enqueue` — pengguna menekan unduh, jauh setelah start).
+  Getter membangun dari `sharedCore` yang sudah final di `onCreate`;
+  bila core gagal, dibangun `UnavailableDownloadUrlProvider` (melempar
+  `IllegalStateException` seperti sebelumnya, ditangkap `DownloadWorker.doWork`).
+  Tidak ada jalur baca sebelum `onCreate` selesai (auto-init WorkManager
+  dimatikan di manifest).
+- **Jujur soal dampak:** konstruktor `RustDownloadUrlProvider` trivial
+  (hanya menyimpan referensi core) — waktu yang dipindah dari `onCreate`
+  praktis **nol**; nilainya struktural (`onCreate` kini hanya berisi yang
+  dibutuhkan frame pertama / pemutaran pertama). Jangan klaim angka cold
+  start dari perubahan ini.
+- **Yang sengaja TIDAK ditunda (diperiksa ulang):** `createSharedCore()`
+  (butir §3.1 — tetap sinkron, kontrak "core belum siap" belum ada),
+  `musicRepository` + `audioSource` (dibaca sinkron MainActivity di
+  komposisi pertama; menunda hanya memindahkan blokir + berisiko lateinit
+  crash / instance `MusicToday` kedua dari fallback `getEngine`, F1/F4),
+  `PlaybackService.audioSourceFactory` (satu assignment), Room/WorkManager
+  (sudah lazy sejak dulu). `getEngine()` di komposisi pertama (butir §3.2)
+  tetap tersisa — butuh ubah tanda tangan NavGraph, di luar file worker ini.
+- **Kompilasi:** belum terverifikasi — Gradle rusak di VM ini; CI run #15
+  sedang jalan dan TIDAK disentuh. Tes yang membaca `app.downloadUrlProvider`
+  (`SharedCoreWiringTest`, `CoreUnavailableTest`) tidak diubah: keduanya
+  membaca setelah `onCreate`, jadi getter malas memenuhi mereka identik.

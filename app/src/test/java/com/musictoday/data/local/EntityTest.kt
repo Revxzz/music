@@ -9,6 +9,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -34,6 +35,15 @@ import org.robolectric.RobolectricTestRunner
  * Catatan: file ini TIDAK menguji `LibraryRepository` (itu ranah
  * LibraryTest) dan TIDAK menguji DAO panas yang sedang diubah agen
  * revisi putaran 2 — hanya perilaku entity + skema yang stabil.
+ *
+ * Tambahan audit 2026-12-22 (agen A3): tes DAO-level untuk metode yang
+ * dipakai produksi tapi belum teruji di sini — `SongDao.markDownloaded`
+ * (nilai eksak), `FavoriteDao.delete`, `PlaylistSongDao.getMaxPosition` /
+ * `delete` / `deleteSongsForPlaylist` / `getAllSongsByPlaylist`, dan
+ * `QueueDao.getMaxPosition` (nilai non-kosong + clear). `DownloadDao`
+ * (delete + tie-break getAll), tie-break `HistoryDao`/`PlaylistDao`,
+ * dan transaksi atomik `LibraryRepository` sudah dikerjakan agen A6
+ * (komit bfff37c, gelombang yang sama) — tidak diduplikasi di sini.
  */
 @RunWith(RobolectricTestRunner::class)
 class EntityTest {
@@ -198,6 +208,32 @@ class EntityTest {
         assertEquals(listOf(songA), db.favoriteDao().getFavoriteSongs().map { it.toSong() })
     }
 
+    @Test
+    fun favoriteDao_getFavoriteSongs_addedAtSama_rowidTieBreak() = runTest {
+        // Tes untuk tie-break ORDER BY f.addedAt DESC, f.rowid DESC
+        // (perbaikan 07:48 WIB): dua favorit dalam milidetik yang sama
+        // (addedAt identik) harus tetap terurut deterministik — yang
+        // terakhir ditambah dulu. Sebelum ada tes ini, tie-break itu
+        // tidak terbukti oleh tes apa pun.
+        val songB = Song(
+            id = "BBB222",
+            title = "Lagu B",
+            artistName = "Artis B",
+            albumName = "Album B",
+            durationSeconds = 240,
+            thumbnailUrl = null,
+        )
+        db.songDao().insertIfAbsent(songA.toEntity())
+        db.songDao().insertIfAbsent(songB.toEntity())
+        db.favoriteDao().insert(FavoriteEntity(songId = songA.id, addedAt = 1000L))
+        db.favoriteDao().insert(FavoriteEntity(songId = songB.id, addedAt = 1000L))
+
+        assertEquals(
+            listOf(songB, songA),
+            db.favoriteDao().getFavoriteSongs().map { it.toSong() },
+        )
+    }
+
     // ---------- HistoryEntity ----------
 
     @Test
@@ -297,6 +333,35 @@ class EntityTest {
     }
 
     @Test
+    fun playlistSongDao_delete_menghapusSatuLaguSaja() = runTest {
+        val songB = Song(
+            id = "BBB222",
+            title = "Lagu B",
+            artistName = "Artis B",
+            albumName = "Album B",
+            durationSeconds = 240,
+            thumbnailUrl = null,
+        )
+        db.songDao().insertIfAbsent(songA.toEntity())
+        db.songDao().insertIfAbsent(songB.toEntity())
+        val playlistId = db.playlistDao().insert(PlaylistEntity(name = "P"))
+        db.playlistSongDao().insert(
+            PlaylistSongEntity(playlistId = playlistId, songId = songA.id, position = 0),
+        )
+        db.playlistSongDao().insert(
+            PlaylistSongEntity(playlistId = playlistId, songId = songB.id, position = 1),
+        )
+
+        db.playlistSongDao().delete(playlistId, songA.id)
+
+        assertEquals(1, queryCount("playlist_songs"))
+        assertEquals(
+            listOf(songB),
+            db.playlistSongDao().getSongsForPlaylist(playlistId).map { it.toSong() },
+        )
+    }
+
+    @Test
     fun playlistSongEntity_hapusPlaylistLangsung_meninggalkanYatim_dokumentasiM9() = runTest {
         // PINNING TEST — mendokumentasikan celah yang masih ada:
         // entity `playlist_songs` TIDAK punya FOREIGN KEY ... ON DELETE
@@ -320,6 +385,15 @@ class EntityTest {
             1,
             queryCount("playlist_songs", "playlistId = ?", playlistId),
         )
+    }
+
+    @Test
+    fun queueDao_getMaxPosition_dbKosong_minusSatu() = runTest {
+        // COALESCE(MAX(position), -1): antrean kosong → posisi pertama
+        // yang dihitung repository adalah 0. Tanpa COALESCE, MAX di
+        // tabel kosong mengembalikan NULL dan Room melempar.
+        assertEquals(-1, db.queueDao().getMaxPosition())
+        assertEquals(-1, db.playlistSongDao().getMaxPosition(1L))
     }
 
     // ---------- QueueEntity ----------
@@ -414,6 +488,165 @@ class EntityTest {
         assertEquals("opus", download.quality)
         assertEquals("la la", download.lyricsPlain)
         assertEquals("[00:01.00] la", download.lyricsSynced)
+    }
+
+    @Test
+    fun downloadDao_delete_menghapusBaris() = runTest {
+        db.downloadDao().upsert(DownloadEntity(songId = songA.id, startedAt = 1000L))
+        assertEquals(1, queryCount("downloads"))
+
+        db.downloadDao().delete(songA.id)
+
+        assertEquals(0, queryCount("downloads"))
+        assertNull(db.downloadDao().getBySongId(songA.id))
+        // Hapus id yang tidak ada harus no-op, bukan exception.
+        db.downloadDao().delete(songA.id)
+    }
+
+    @Test
+    fun downloadDao_getAll_startedAtSama_rowidTieBreak() = runTest {
+        // Tie-break ORDER BY startedAt DESC, rowid DESC: dua unduhan
+        // dalam milidetik yang sama tetap terurut — upsert terakhir dulu.
+        val songB = Song(
+            id = "BBB222",
+            title = "Lagu B",
+            artistName = "Artis B",
+            albumName = "Album B",
+            durationSeconds = 240,
+            thumbnailUrl = null,
+        )
+        db.downloadDao().upsert(DownloadEntity(songId = songA.id, startedAt = 1000L))
+        db.downloadDao().upsert(DownloadEntity(songId = songB.id, startedAt = 1000L))
+
+        assertEquals(
+            listOf(songB.id, songA.id),
+            db.downloadDao().getAll().map { it.songId },
+        )
+    }
+
+    // ---------- getById: id tidak ada → null ----------
+
+    @Test
+    fun dao_getById_idTidakAda_null() = runTest {
+        assertNull(db.songDao().getById("TIDAK-ADA"))
+        assertNull(db.historyDao().getById("TIDAK-ADA"))
+        assertNull(db.playlistDao().getById(9999L))
+        assertNull(db.downloadDao().getBySongId("TIDAK-ADA"))
+        assertFalse(db.favoriteDao().isFavorite("TIDAK-ADA"))
+    }
+
+    // ---------- SongDao.markDownloaded ----------
+
+    @Test
+    fun songDao_markDownloaded_mengisiKolomUnduhan() = runTest {
+        db.songDao().insertIfAbsent(songA.toEntity())
+        db.songDao().markDownloaded(songA.id, "/tmp/AAA111.opus", 5000L)
+
+        val readBack = db.songDao().getById(songA.id)
+        assertNotNull(readBack)
+        assertEquals("/tmp/AAA111.opus", readBack!!.downloadedPath)
+        assertTrue(readBack.isDownloaded)
+        assertEquals(5000L, readBack.downloadedAt)
+        // UPDATE hanya menyentuh kolom unduhan — metadata katalog utuh.
+        assertEquals("Lagu A", readBack.title)
+        assertEquals(0, readBack.plays)
+    }
+
+    // ---------- FavoriteDao.delete ----------
+
+    @Test
+    fun favoriteDao_delete_menghapusFavorit() = runTest {
+        db.songDao().insertIfAbsent(songA.toEntity())
+        db.favoriteDao().insert(FavoriteEntity(songId = songA.id, addedAt = 1000L))
+        assertTrue(db.favoriteDao().isFavorite(songA.id))
+
+        db.favoriteDao().delete(songA.id)
+
+        assertFalse(db.favoriteDao().isFavorite(songA.id))
+        assertEquals(0, queryCount("favorites"))
+        // DELETE tanpa baris cocok harus no-op, bukan exception.
+        db.favoriteDao().delete(songA.id)
+    }
+
+    // ---------- PlaylistSongDao: getMaxPosition / delete ----------
+
+    @Test
+    fun playlistSongDao_getMaxPosition_danDelete() = runTest {
+        val songB = Song(
+            id = "BBB222",
+            title = "Lagu B",
+            artistName = "Artis B",
+            albumName = "Album B",
+            durationSeconds = 240,
+            thumbnailUrl = null,
+        )
+        db.songDao().insertIfAbsent(songA.toEntity())
+        db.songDao().insertIfAbsent(songB.toEntity())
+        val playlistId = db.playlistDao().insert(PlaylistEntity(name = "P"))
+
+        assertEquals(-1, db.playlistSongDao().getMaxPosition(playlistId))
+        db.playlistSongDao().insert(
+            PlaylistSongEntity(playlistId = playlistId, songId = songA.id, position = 0),
+        )
+        db.playlistSongDao().insert(
+            PlaylistSongEntity(playlistId = playlistId, songId = songB.id, position = 1),
+        )
+        assertEquals(1, db.playlistSongDao().getMaxPosition(playlistId))
+
+        db.playlistSongDao().delete(playlistId, songB.id)
+        assertEquals(0, db.playlistSongDao().getMaxPosition(playlistId))
+        assertEquals(1, queryCount("playlist_songs"))
+
+        db.playlistSongDao().deleteSongsForPlaylist(playlistId)
+        assertEquals(0, queryCount("playlist_songs"))
+        assertEquals(-1, db.playlistSongDao().getMaxPosition(playlistId))
+    }
+
+    // ---------- PlaylistSongDao.getAllSongsByPlaylist ----------
+
+    @Test
+    fun playlistSongDao_getAllSongsByPlaylist_mengelompokkanSemuaPlaylist() = runTest {
+        val songB = Song(
+            id = "BBB222",
+            title = "Lagu B",
+            artistName = "Artis B",
+            albumName = "Album B",
+            durationSeconds = 240,
+            thumbnailUrl = null,
+        )
+        db.songDao().insertIfAbsent(songA.toEntity())
+        db.songDao().insertIfAbsent(songB.toEntity())
+        val id1 = db.playlistDao().insert(PlaylistEntity(name = "Satu"))
+        val id2 = db.playlistDao().insert(PlaylistEntity(name = "Dua"))
+        db.playlistSongDao().insert(
+            PlaylistSongEntity(playlistId = id1, songId = songA.id, position = 0),
+        )
+        db.playlistSongDao().insert(
+            PlaylistSongEntity(playlistId = id1, songId = songB.id, position = 1),
+        )
+        db.playlistSongDao().insert(
+            PlaylistSongEntity(playlistId = id2, songId = songA.id, position = 0),
+        )
+
+        val pairs = db.playlistSongDao().getAllSongsByPlaylist()
+        assertEquals(3, pairs.size)
+        // ORDER BY playlistId, position ASC (kontrak M10).
+        assertEquals(listOf(id1, id1, id2), pairs.map { it.playlistId })
+        assertEquals(listOf(songA.id, songB.id, songA.id), pairs.map { it.song.id })
+        assertEquals(listOf("Lagu A", "Lagu B", "Lagu A"), pairs.map { it.song.title })
+    }
+
+    // ---------- QueueDao.getMaxPosition ----------
+
+    @Test
+    fun queueDao_getMaxPosition_kosongMinusSatu() = runTest {
+        assertEquals(-1, db.queueDao().getMaxPosition())
+        db.queueDao().insert(QueueEntity(songId = songA.id, position = 0))
+        assertEquals(0, db.queueDao().getMaxPosition())
+        db.queueDao().insert(QueueEntity(songId = songA.id, position = 2))
+        assertEquals(2, db.queueDao().getMaxPosition())
+        db.queueDao().clear()
+        assertEquals(-1, db.queueDao().getMaxPosition())
     }
 
     // ---------- Sanity: semua 7 tabel ada ----------

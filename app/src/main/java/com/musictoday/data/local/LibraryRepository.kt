@@ -8,16 +8,27 @@ import java.io.File
  * playlist, antrean, unduhan). Signature di sini adalah kontrak antar-task;
  * jangan diubah sepihak.
  *
+ * Class ini `open` (dan [getFavorites] `open`) supaya tes dapat membuat
+ * stub yang melempar secara deterministik — mensimulasikan kegagalan muat
+ * TIDAK bisa dilakukan dengan menutup RoomDatabase, karena
+ * SQLiteOpenHelper membuka ulang DB in-memory yang kosong beserta
+ * skemanya pada query berikutnya (lihat LibraryViewModelTest).
+ *
  * Catatan: lagu yang difavoritkan / masuk riwayat / playlist / antrean
  * selalu disimpan dulu ke tabel `songs` (insert-if-absent) agar join DAO
  * tidak kehilangan baris, dan agar cache stream/download di baris itu
  * tidak tertimpa oleh REPLACE.
  */
-class LibraryRepository(private val db: MusicDatabase) {
+open class LibraryRepository(private val db: MusicDatabase) {
 
     suspend fun addFavorite(song: Song) {
-        db.songDao().insertIfAbsent(song.toEntity())
-        db.favoriteDao().insert(FavoriteEntity(songId = song.id))
+        // M4 (konsistensi): insert lagu + insert favorit harus atomik,
+        // seperti addHistory/addToPlaylist/enqueue — sebelumnya dua
+        // panggilan terpisah di luar transaksi.
+        db.withTransaction {
+            db.songDao().insertIfAbsent(song.toEntity())
+            db.favoriteDao().insert(FavoriteEntity(songId = song.id))
+        }
     }
 
     suspend fun removeFavorite(songId: String) {
@@ -28,7 +39,7 @@ class LibraryRepository(private val db: MusicDatabase) {
         return db.favoriteDao().isFavorite(songId)
     }
 
-    suspend fun getFavorites(): List<Song> {
+    open suspend fun getFavorites(): List<Song> {
         return db.favoriteDao().getFavoriteSongs().map { it.toSong() }
     }
 
@@ -79,6 +90,22 @@ class LibraryRepository(private val db: MusicDatabase) {
         }
     }
 
+    suspend fun getPlaylist(playlistId: Long): PlaylistWithSongs? {
+        // C8: 2 query — playlist + lagu JOIN ORDER BY position (DAO).
+        // Dipakai layar detail playlist lokal; sebelumnya tidak ada akses
+        // satu-playlist (hanya getPlaylists() untuk semua), jadi tap
+        // playlist di Library tidak bisa membuka detail apa pun.
+        val entity = db.playlistDao().getById(playlistId) ?: return null
+        val songs = db.playlistSongDao().getSongsForPlaylist(playlistId).map { it.toSong() }
+        return PlaylistWithSongs(playlist = entity.toPlaylist(), songs = songs)
+    }
+
+    suspend fun removeFromPlaylist(playlistId: Long, songId: String) {
+        // Hapus satu lagu; celah posisi yang tertinggal tidak masalah —
+        // urutan ditentukan ORDER BY position, bukan posisi berurutan.
+        db.playlistSongDao().delete(playlistId, songId)
+    }
+
     suspend fun getPlaylists(): List<PlaylistWithSongs> {
         // M10: dulu N+1 query (satu getSongsForPlaylist per playlist).
         // Kini 2 query total: semua playlist + semua lagu semua playlist
@@ -114,21 +141,26 @@ class LibraryRepository(private val db: MusicDatabase) {
     }
 
     suspend fun markDownloaded(songId: String, filePath: String) {
+        // Baca-ubah-tulis baris downloads + UPDATE baris songs harus
+        // atomik: sebelumnya upsert dan markDownloaded bisa terpisah
+        // bila salah satunya gagal di tengah jalan.
         val now = System.currentTimeMillis()
         val file = File(filePath)
         val size = if (file.exists()) file.length() else 0L
-        val existing = db.downloadDao().getBySongId(songId)
-        db.downloadDao().upsert(
-            (existing ?: DownloadEntity(songId = songId, startedAt = now)).copy(
-                filePath = filePath,
-                fileSize = size,
-                downloadedSize = size,
-                status = DownloadStatus.COMPLETED,
-                progress = 100,
-                completedAt = now,
-            ),
-        )
-        db.songDao().markDownloaded(songId, filePath, now)
+        db.withTransaction {
+            val existing = db.downloadDao().getBySongId(songId)
+            db.downloadDao().upsert(
+                (existing ?: DownloadEntity(songId = songId, startedAt = now)).copy(
+                    filePath = filePath,
+                    fileSize = size,
+                    downloadedSize = size,
+                    status = DownloadStatus.COMPLETED,
+                    progress = 100,
+                    completedAt = now,
+                ),
+            )
+            db.songDao().markDownloaded(songId, filePath, now)
+        }
     }
 
     suspend fun getDownloads(): List<Download> {

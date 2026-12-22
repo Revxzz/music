@@ -7,6 +7,8 @@ import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -95,6 +97,10 @@ class LibraryTest {
         repository.addHistory(songA, playedAt = 2000L)
 
         assertEquals(listOf(songA), repository.getHistory())
+        // Nama tes ini menjanjikan playCount — sebelumnya tidak pernah
+        // di-assert, jadi increment atomik M4 tidak teruji sama sekali.
+        assertEquals(2, db.historyDao().getById(songA.id)?.playCount)
+        assertEquals(2000L, db.historyDao().getById(songA.id)?.playedAt)
     }
 
     @Test
@@ -163,5 +169,117 @@ class LibraryTest {
         assertEquals("/data/data/com.musictoday/files/downloads/AAA111.opus", downloads[0].filePath)
         assertEquals(DownloadStatus.COMPLETED, downloads[0].status)
         assertEquals(100, downloads[0].progress)
+    }
+
+    // ---------- DB kosong / tidak ada ----------
+
+    @Test
+    fun emptyDb_semuaGetter_mengembalikanKosong() = runTest {
+        assertTrue(repository.getFavorites().isEmpty())
+        assertTrue(repository.getHistory().isEmpty())
+        assertTrue(repository.getPlaylists().isEmpty())
+        assertTrue(repository.getQueue().isEmpty())
+        assertTrue(repository.getDownloads().isEmpty())
+        assertFalse(repository.isFavorite(songA.id))
+        assertNull(db.songDao().getById(songA.id))
+        assertNull(db.historyDao().getById(songA.id))
+        assertNull(db.playlistDao().getById(1L))
+        assertNull(db.downloadDao().getBySongId(songA.id))
+    }
+
+    @Test
+    fun removeFavorite_laguBukanFavorit_tidakError() = runTest {
+        // DELETE tanpa baris yang cocok harus no-op, bukan exception.
+        repository.removeFavorite(songA.id)
+        assertFalse(repository.isFavorite(songA.id))
+        assertTrue(repository.getFavorites().isEmpty())
+    }
+
+    @Test
+    fun deletePlaylist_idTidakAda_tidakError() = runTest {
+        repository.deletePlaylist(9999L)
+        assertTrue(repository.getPlaylists().isEmpty())
+    }
+
+    // ---------- Riwayat: limit + tie-break ----------
+
+    @Test
+    fun getHistory_limit_mengembalikanTerbaruSaja() = runTest {
+        val songC = Song(
+            id = "CCC333",
+            title = "Lagu C",
+            artistName = "Artis C",
+            albumName = "Album C",
+            durationSeconds = 200,
+            thumbnailUrl = null,
+        )
+        repository.addHistory(songA, playedAt = 1000L)
+        repository.addHistory(songB, playedAt = 2000L)
+        repository.addHistory(songC, playedAt = 3000L)
+
+        // LIMIT 2 harus memotong dari ujung terlama, bukan terbaru.
+        assertEquals(listOf(songC, songB), repository.getHistory(limit = 2))
+        assertEquals(listOf(songC, songB, songA), repository.getHistory())
+    }
+
+    @Test
+    fun getHistory_playedAtSama_rowidTieBreak_terakhirDulu() = runTest {
+        // Dua lagu diputar dalam milidetik yang sama (playedAt identik):
+        // urutan harus tetap deterministik — yang terakhir diputar dulu.
+        // Dipecah rowid: upsert REPLACE memberi rowid baru tiap pemutaran.
+        repository.addHistory(songA, playedAt = 1000L)
+        repository.addHistory(songB, playedAt = 1000L)
+
+        assertEquals(listOf(songB, songA), repository.getHistory())
+    }
+
+    // ---------- Unduhan: efek samping ke baris songs ----------
+
+    @Test
+    fun markDownloaded_memperbaruiBarisSongs() = runTest {
+        // Tes lama hanya membaca tabel downloads — UPDATE ke tabel
+        // songs (isDownloaded/downloadedPath/downloadedAt) tidak teruji,
+        // dan tanpa baris songs UPDATE itu diam-diam no-op (perbaikan
+        // I9 di DownloadWorker memastikan baris songs ada dulu).
+        repository.addFavorite(songA)
+        repository.markDownloaded(songA.id, "/tmp/AAA111.opus")
+
+        val songRow = db.songDao().getById(songA.id)
+        assertNotNull(songRow)
+        assertTrue(songRow!!.isDownloaded)
+        assertEquals("/tmp/AAA111.opus", songRow.downloadedPath)
+        assertNotNull(songRow.downloadedAt)
+        assertEquals(1, repository.getDownloads().size)
+        assertEquals(DownloadStatus.COMPLETED, repository.getDownloads()[0].status)
+    }
+
+    // ---------- Playlist: urutan + tambah-duplikat ----------
+
+    @Test
+    fun getPlaylists_urutanTerbaruDulu_walauCreatedAtSama() = runTest {
+        // Dua playlist dibuat berurutan — createdAt bisa jatuh di
+        // milidetik yang sama; tie-break id DESC menjaga urutan.
+        val id1 = repository.createPlaylist("Satu")
+        val id2 = repository.createPlaylist("Dua")
+
+        val playlists = repository.getPlaylists()
+        assertEquals(listOf(id2, id1), playlists.map { it.playlist.id })
+    }
+
+    @Test
+    fun addToPlaylist_laguSamaDuaKali_satuBarisPosisiTerbaru() = runTest {
+        // PK (playlistId, songId) + REPLACE: tambah ulang lagu yang sama
+        // tidak menduplikasi baris — posisi menjadi yang terbaru
+        // (lagu pindah ke akhir playlist). Perilaku ini dipin di sini,
+        // bukan diubah diam-diam.
+        val playlistId = repository.createPlaylist("Campuran")
+        repository.addToPlaylist(playlistId, songA)
+        repository.addToPlaylist(playlistId, songB)
+        repository.addToPlaylist(playlistId, songA)
+
+        val playlists = repository.getPlaylists()
+        assertEquals(1, playlists.size)
+        assertEquals(listOf(songB, songA), playlists[0].songs)
+        assertEquals(2, db.playlistSongDao().getSongsForPlaylist(playlistId).size)
     }
 }

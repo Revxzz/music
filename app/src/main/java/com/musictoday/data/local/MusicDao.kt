@@ -56,7 +56,11 @@ interface HistoryDao {
 
     @Query(
         "SELECT s.* FROM songs s INNER JOIN history h ON s.id = h.songId " +
-            "ORDER BY h.playedAt DESC LIMIT :limit",
+            // playedAt beresolusi milidetik: dua lagu yang diputar dalam
+            // milidetik yang sama seri — rowid memecah seri. Upsert
+            // history memakai REPLACE, jadi rowid selalu mencerminkan
+            // pemutaran terakhir (sama pola dengan FavoriteDao, 07:48).
+            "ORDER BY h.playedAt DESC, h.rowid DESC LIMIT :limit",
     )
     suspend fun getHistorySongs(limit: Int): List<SongEntity>
 }
@@ -66,7 +70,10 @@ interface PlaylistDao {
     @Insert
     suspend fun insert(playlist: PlaylistEntity): Long
 
-    @Query("SELECT * FROM playlists ORDER BY createdAt DESC")
+    // createdAt beresolusi milidetik: dua playlist yang dibuat dalam
+    // milidetik yang sama seri — id AUTOINCREMENT (monoton naik) memecah
+    // seri supaya "terbaru dulu" tetap deterministik.
+    @Query("SELECT * FROM playlists ORDER BY createdAt DESC, id DESC")
     suspend fun getAll(): List<PlaylistEntity>
 
     @Query("SELECT * FROM playlists WHERE id = :playlistId")
@@ -142,7 +149,10 @@ interface DownloadDao {
     @Query("SELECT * FROM downloads WHERE songId = :songId")
     suspend fun getBySongId(songId: String): DownloadEntity?
 
-    @Query("SELECT * FROM downloads ORDER BY startedAt DESC")
+    // startedAt beresolusi milidetik: dua unduhan yang dimulai dalam
+    // milidetik yang sama seri — rowid memecah seri (upsert REPLACE
+    // memberi rowid baru, jadi rowid mencerminkan upsert terakhir).
+    @Query("SELECT * FROM downloads ORDER BY startedAt DESC, rowid DESC")
     suspend fun getAll(): List<DownloadEntity>
 
     @Query("DELETE FROM downloads WHERE songId = :songId")

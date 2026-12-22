@@ -1,6 +1,7 @@
 package com.musictoday.player
 
 import android.content.Context
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
@@ -263,7 +264,23 @@ class DownloadWorker(
             // agar WorkManager mencatat CANCELLED, bukan FAILED.
             throw e
         } catch (e: IOException) {
-            fail(songId, targetFile, if (isStopped) DownloadStatus.CANCELLED else DownloadStatus.FAILED)
+            // C5-2: jaringan putus di tengah unduhan (IOException dari
+            // OkHttp) sebelumnya langsung fail() → FAILED terminal DAN
+            // parsial dihapus — gangguan sesaat memaksa unduh ulang dari
+            // nol. Sekarang: coba lagi TERBATAS (runAttemptCount < 3,
+            // backoff eksponensial di createRequest) TANPA menghapus
+            // parsial dan TANPA menandai FAILED — percobaan berikut
+            // me-resolve URL baru (URL lama bisa kedaluwarsa) dan
+            // me-resume dari parsial lewat header Range. Baris DB tetap
+            // DOWNLOADING selama retry. Setelah batas habis, FAILED
+            // seperti dulu. Pembatalan (isStopped) tetap CANCELLED.
+            if (isStopped) {
+                fail(songId, targetFile, DownloadStatus.CANCELLED)
+            } else if (runAttemptCount < MAX_NETWORK_RETRIES) {
+                Result.retry()
+            } else {
+                fail(songId, targetFile, DownloadStatus.FAILED)
+            }
         } catch (e: Exception) {
             fail(songId, targetFile, if (isStopped) DownloadStatus.CANCELLED else DownloadStatus.FAILED)
         }
@@ -400,6 +417,14 @@ class DownloadWorker(
         /** Laporkan progres ke DB tiap ~1 MB agar tidak membanjiri Room. */
         private const val PROGRESS_REPORT_BYTES = 1_048_576L
 
+        /**
+         * C5-2: jumlah retry maksimum untuk IOException di tengah unduhan
+         * (runAttemptCount mulai 0 → 3x retry, 4x percobaan total).
+         * Hanya IOException yang di-retry; HTTP gagal / provider gagal
+         * tetap FAILED langsung.
+         */
+        private const val MAX_NETWORK_RETRIES = 3
+
         private val DEFAULT_CLIENT: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectTimeout(30, TimeUnit.SECONDS)
@@ -430,6 +455,11 @@ class DownloadWorker(
                         .setRequiresStorageNotLow(true)
                         .build(),
                 )
+                // C5-2: backoff eksponensial untuk Result.retry() saat
+                // jaringan putus (10 dtk → 20 → 40); default WorkManager
+                // juga 10 dtk eksponensial, ditulis eksplisit supaya
+                // perilaku retry tidak bergantung pada default implisit.
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
                 .addTag("download")
                 .build()
         }

@@ -19,9 +19,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.painter.ColorPainter
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import com.musictoday.player.DownloadWorker
 import com.musictoday.player.RepeatMode
 
 /**
@@ -155,8 +157,31 @@ private fun playerContent(
             }
         }
         Spacer(Modifier.height(12.dp))
-        Button(onClick = onShowLyrics) {
-            Text("Lirik")
+        // C5-1: tombol Unduh — satu-satunya pemicu DownloadWorker di
+        // aplikasi. Sebelumnya tidak ada UI yang memanggil
+        // DownloadWorker.enqueue, jadi fitur unduh tidak terjangkau.
+        // Metadata (judul/artis/durasi/cover) dari ViewModel supaya
+        // worker bisa memastikan baris `songs` ada sebelum
+        // markDownloaded (perbaikan I9). Enqueue unik (KEEP): tap
+        // ganda tidak membuat duplikat.
+        val context = LocalContext.current
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Button(onClick = onShowLyrics) {
+                Text("Lirik")
+            }
+            TextButton(
+                onClick = {
+                    viewModel.currentSongForDownload()?.let { song ->
+                        DownloadWorker.enqueue(context, song.id, song)
+                    }
+                },
+                enabled = state.songId.isNotBlank() && !state.isLoading,
+            ) {
+                Text("Unduh")
+            }
         }
 
         Spacer(Modifier.height(24.dp))

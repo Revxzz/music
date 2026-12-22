@@ -59,6 +59,15 @@ impl FileCache {
         fs::read_to_string(path).ok()
     }
 
+    /// Delete the entry for `key` (C11, sapu bug runtime 2026-12-22):
+    /// a cached body that no longer parses is treated as a miss, and
+    /// the poisoned file is removed so the next call re-fetches
+    /// instead of failing again until the TTL expires. A missing file
+    /// is not an error.
+    pub fn invalidate(&self, key: &str) {
+        let _ = fs::remove_file(self.path(key));
+    }
+
     /// Write an entry, then evict oldest entries while the dir total
     /// is over the cap. Returns the write error instead of swallowing
     /// it (bug M8); callers that treat the cache as best-effort use
