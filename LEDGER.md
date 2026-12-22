@@ -1413,3 +1413,33 @@ satu gelombang datar, semua selesai, tidak ada yang macet. Commit lokal
   commit ini). Tidak ada tes yang dilemahkan.
 - Pembuktian akhir: push kedua commit ini, pantau CI run berikutnya
   (APK baru berisi JNA 5.17.0 + fetcher Coil + perbaikan 13 tes).
+
+## 2026-12-22 — Build ceb2e1a2 gagal 2x: plugin KSP tidak ter-resolve (Central 429)
+- CI run 50949295999 (commit ceb2e1a2) GAGAL dua kali dengan pola identik
+  (attempt #1 08:56–08:58 WIB, attempt #2 10:21–10:23 WIB; masing-masing
+  ~75 detik–1,5 menit): step 7 "Build debug APK" gagal ~13–14 detik;
+  step 1–5 success; step 6 "Unit tests" tercatat success tapi memakai
+  continue-on-error dan total run terlalu singkat — tes tidak sempat jalan.
+- Error (dibaca dari log via Chrome Malik, attempt #1 10:18–10:20 WIB dan
+  attempt #2 10:39–10:42 WIB): `Plugin [id: 'com.google.devtools.ksp',
+  version: '2.1.0-1.0.29', apply: false] was not found` di
+  build.gradle.kts baris 2; tidak ada task Gradle yang jalan; log TIDAK
+  memuat penyebab transport (0 "Caused by", 0 "429"/timeout/TLS — Gradle
+  tidak mencatat fetch repositori pada verbosity default).
+- BUKAN salah kode: build.gradle.kts + settings.gradle.kts IDENTIK antara
+  503bac9c (tes jalan) dan ceb2e1a2; artefak KSP 2.1.0-1.0.29 ADA —
+  marker POM + symbol-processing-gradle-plugin (POM + JAR) HTTP 200 di
+  Maven Central dan Gradle Plugin Portal (diverifikasi Muse 10:20 WIB).
+- Dugaan terkuat: Maven Central membatasi (HTTP 429) runner GitHub Actions
+  — pola ini dilaporkan proyek lain pada Des 2026 (Gradle gagal resolve
+  plugin dari runner pool karena Central 429). Status resmi Plugin Portal:
+  Operational, tanpa outage.
+- Perbaikan (commit 03f544d, settings.gradle.kts saja): pluginManagement
+  mengutamakan gradlePluginPortal() (semua plugin ada di sana), lalu
+  google(), lalu mirror resmi Google untuk Maven Central
+  (maven-central.storage-download.googleapis.com/maven2), lalu
+  mavenCentral(); dependencyResolutionManagement memakai urutan yang sama
+  (google, mirror, Central). Mirror diverifikasi berisi artefak KSP
+  (marker + JAR, HTTP 200). Bila build tetap gagal dengan error yang sama,
+  penyebabnya bukan Central — langkah berikut: log --info atau cache
+  dependensi (gradle/actions/setup-gradle).
