@@ -10,7 +10,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import uniffi.musictoday_core.AudioFormat
@@ -45,14 +44,28 @@ import uniffi.musictoday_core.SongStream
  * Pola Robolectric: `@Config(application = Application::class)` supaya
  * framework TIDAK membuat `MusicTodayApp` dari manifest sebelum tes
  * (onCreate-nya akan memanggil kode native); tes membangun
- * `MusicTodayApp` sendiri lewat `Robolectric.buildApplication(...).create()`
+ * `MusicTodayApp` sendiri — `MusicTodayApp().apply { onCreate() }` —
  * SETELAH memasang [MusicTodayApp.coreFactory] fake di [setUp].
+ * `Robolectric.buildApplication(...)` yang dipakai sebelumnya sudah
+ * DIHAPUS di Robolectric 4.13 (tidak ada di javadoc 4.13; daftar
+ * removal di panduan migrasi resmi tidak menyebutkannya, tapi javadoc
+ * adalah buktinya — `buildActivity`/`buildService` masih ada, hanya
+ * `buildApplication`/`setupApplication` yang hilang). Instansiasi
+ * langsung + `onCreate()` adalah penggantinya, dan aman di sini karena
+ * tidak ada baris di jalur `onCreate` yang memakai Context dasar:
+ * `cacheDir` hanya dipakai `createSharedCore()`, yang dilewati karena
+ * `coreFactory` terpasang; sisanya konstruktor wrapper + assignment.
  *
- * Fake bridge: [MusicToday] adalah `open class` hasil generate UniFFI
- * dan `audio()`/`download()`/`fallbackActive()` adalah `override fun`
- * tanpa `final` — fake memakai konstruktor `MusicToday(NoPointer)`
- * yang disediakan UniFFI "Only used for tests": tidak ada pemanggilan
- * native, tidak ada jaringan.
+ * Fake bridge: [MusicToday] adalah `open class` hasil generate UniFFI,
+ * TAPI method-methodnya di-generate sebagai `override fun` tanpa
+ * `open` — di Kotlin itu berarti final dan TIDAK bisa di-override.
+ * Karena itu `audio()`/`download()`/`fallbackActive()` sengaja
+ * ditandai `open` secara manual di binding (lihat komentar di atas
+ * `open class MusicToday` di musictoday_core.kt); bila binding
+ * di-regenerate, `open` itu harus diterapkan ulang, kalau tidak fake
+ * ini tidak lagi kompil. Fake memakai konstruktor
+ * `MusicToday(NoPointer)` yang disediakan UniFFI "Only used for
+ * tests": tidak ada pemanggilan native, tidak ada jaringan.
  *
  * BELUM TERVERIFIKASI: Gradle dilarang di VM ini (lihat LEDGER.md
  * blocker), jadi tes di file ini ditulis, belum dieksekusi.
@@ -142,9 +155,20 @@ class SharedCoreWiringTest {
         // Seam tes (F4): pasang SEBELUM Application dibuat — onCreate
         // memakai pabrik ini, bukan newWithCache (native).
         MusicTodayApp.coreFactory = { fake }
-        app = Robolectric.buildApplication(MusicTodayApp::class.java)
-            .create()
-            .get()
+        // Robolectric 4.13 menghapus Robolectric.buildApplication(...),
+        // jadi bangun MusicTodayApp langsung lalu jalankan onCreate()
+        // eksplisit. Ini BUKAN Application biasa: instance MusicTodayApp
+        // asli yang onCreate-nya sudah jalan penuh — sharedCore (fake),
+        // musicRepository, audioSource, downloadUrlProvider, dan
+        // PlaybackService.audioSourceFactory semuanya ter-wiring.
+        // @Config(application = Application::class) di atas tetap
+        // dipertahankan supaya framework TIDAK membuat MusicTodayApp
+        // dari manifest sebelum setUp (onCreate-nya akan memanggil
+        // kode native). Tanpa base context pun aman: tidak ada baris
+        // di jalur onCreate yang memakai Context dasar (cacheDir hanya
+        // dipakai createSharedCore(), yang dilewati karena coreFactory
+        // terpasang; Log.d/SystemClock di-shadow Robolectric).
+        app = MusicTodayApp().apply { onCreate() }
     }
 
     @After

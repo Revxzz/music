@@ -81,17 +81,18 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
-            // JNA-TRIM (docs/analysis/JNA-TRIM.md): JNA 5.16.0 membawa
+            // JNA-TRIM (docs/analysis/JNA-TRIM.md): JNA 5.16.0 JAR membawa
             // libjnidispatch untuk 28 platform di dalam jar-nya; 7 file
             // non-.so (AIX/macOS/Windows) ikut masuk ke APK padahal tidak
             // pernah dipakai di Android (JNA di Android hanya mencari
-            // android-<abi>, yang bahkan tidak ada di jar ini). File .so
-            // JNA (linux-*, sunos-*, dsb.) sudah dibuang AGP sendiri.
-            // Dibuang di sini (resources, BUKAN jniLibs — file-file ini
-            // adalah Java resource di bawah com/sun/jna/, bukan native
-            // lib di lib/<abi>/). Binding UniFFI tidak disentuh: tidak
-            // ada file android-* yang dibuang, dan tidak ada
-            // libjnidispatch.so Android di APK yang dipertahankan/dibuang.
+            // android-<abi>, yang bahkan tidak ada di jar ini).
+            // Sejak fix JNA-DISPATCH (JNA jar -> AAR), classes.jar di AAR
+            // TIDAK lagi mengandung resource native apa pun, jadi excludes
+            // di bawah ini sudah menjadi no-op — dipertahankan sebagai
+            // pengaman bila dependensi kembali ke jar. File .so dispatch
+            // Android kini datang dari jni/<abi>/ AAR (bukan resource),
+            // jadi TIDAK ada file android-* yang dibuang di sini.
+            // Binding UniFFI tidak disentuh.
             excludes += "com/sun/jna/aix-ppc/libjnidispatch.a"
             excludes += "com/sun/jna/aix-ppc64/libjnidispatch.a"
             excludes += "com/sun/jna/darwin-aarch64/libjnidispatch.jnilib"
@@ -149,8 +150,16 @@ dependencies {
     // eMudhra, tanpa perubahan API; POM 4.12.1 tetap memakai okio 3.6.0.
     implementation("com.squareup.okhttp3:okhttp:4.12.1")
 
-    // JNA — dipakai binding UniFFI hasil generate (uniffi.musictoday_core)
-    implementation("net.java.dev.jna:jna:5.16.0")
+    // JNA — dipakai binding UniFFI hasil generate (uniffi.musictoday_core).
+    // WAJIB @aar (bukan jar): jar JNA 5.16.0 TIDAK mengandung
+    // libjnidispatch Android sama sekali (tanpa entri android-*), sehingga
+    // Native.<clinit> gagal di perangkat (lihat docs/analysis/JNA-DISPATCH-FIX.md).
+    // AAR resmi yang sama (Maven Central, SHA-1 terverifikasi) membawa
+    // jni/arm64-v8a + jni/armeabi-v7a/libjnidispatch.so yang dipaketkan AGP
+    // ke lib/<abi>/ — persis yang dicari System.loadLibrary("jnidispatch").
+    // Split ABI sudah membatasi ke arm64-v8a + armeabi-v7a, jadi .so AAR
+    // untuk x86/x86_64/mips/armeabi tidak ikut masuk APK.
+    implementation("net.java.dev.jna:jna:5.16.0@aar")
 
     // Unit tests
     testImplementation("junit:junit:4.13.2")

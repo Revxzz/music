@@ -1212,3 +1212,76 @@ satu gelombang datar, semua selesai, tidak ada yang macet. Commit lokal
 - Regresi HIJAU: cargo test 136/0/20, clippy 0 warning, fmt bersih, build
   0 warning — baseline (e96cdd5) dan final (9ffacd0) identik. Tidak ada
   kode Rust yang berubah (git diff core/src|tests|Cargo.* kosong).
+
+## Perbaiki kompilasi unit test Kotlin — gelombang 5 worker (2026-12-22 06:38-06:44 WIB)
+- Mandat Malik 06:30 "lakukan semaksimal mungkin" + 06:38 "usahakan normal
+  nanti pas dijalankan gaada bug": tes tidak cukup hanya kompilasi, harus
+  benar-benar LULUS di CI; risiko runtime diselidiki.
+- Worker 1 (coroutines-test): penyebab = import extension function hilang
+  (setMain/resetMain/runCurrent adalah extension top-level di
+  kotlinx.coroutines.test 1.9.0, bukan member). 4 commit (9790031, e4b1ae8,
+  14ba8df, 208da88): tepat 7 baris import, 0 perubahan logika. Diverifikasi
+  koordinator dari sources 1.9.0 (TestDispatchers.kt:19,33; TestScope.kt:
+  95,104,117 — nomor baris cocok).
+- Worker 2 (Robolectric): `Robolectric.buildApplication` tidak ada di 4.13
+  (0 kemunculan di Robolectric.java sources 4.13; buildActivity/buildService
+  masih ada). Commit 1a2c2ac, 1 file: `MusicTodayApp().apply { onCreate() }`
+  setelah coreFactory fake dipasang; @Config(application = Application::class)
+  dipertahankan. Diagnostik `MatchGroup?` adalah artefak error-recovery
+  compiler, bukan tipe nyata.
+- Worker 3 (sapu 20 file tes): tidak ada error kompilasi lain. 2 perbaikan:
+  f578208 EntityTest (4 asersi bandingkan Song vs List<SongEntity> dari DAO —
+  kompil jalan, runtime selalu gagal; tambah `.map { it.toSong() }`);
+  c38ec4b FIX-PROD parseLrc di MusicRepository.kt (fraksi 20 digit lolos
+  jadi 1999 ms karena take(3) dulu; kini toLongOrNull() dulu baru take(3);
+  kontrak LrcHourLikeTimestampTest.angkaRaksasa_*).
+- Worker 4 (regresi/review): cargo test 136/0/20, clippy 0, fmt bersih
+  (dijalankan sendiri 2x; koordinator verifikasi ulang: 136/0/20, clippy 0,
+  fmt bersih). TEMUAN KRITIS: 3 file tes meng-override method FINAL
+  `MusicToday` (binding generate: `open class` tapi 0 `open fun`) —
+  SharedCoreWiringTest:80,101,141 (audio/download/fallbackActive),
+  PlainLyricsFallbackTest:197 (lyrics), RustDownloadUrlProviderTest:51
+  (download). Tanpa seam `open`/restrukturisasi, kompilasi CI tetap gagal.
+- Worker 5 (risiko JNA): RISIKO NYATA terbukti — jar JNA 5.16.0: 28 lib
+  desktop, 0 entri android-* (SHA-1 cocok Maven Central); binding hanya
+  memuat lewat Native.load (musictoday_core.kt:384), 0 System.loadLibrary
+  lain; Native.<clinit> memicu loadNativeDispatchLibrary → di Android cari
+  android-<arch> → UnsatisfiedLinkError di panggilan Rust pertama.
+  Perbaikan commit c2f8663: JNA jar → `5.16.0@aar` (AAR resmi SHA-1 cocok,
+  berisi jni/arm64-v8a + armeabi-v7a/libjnidispatch.so 168.328/126.496 B;
+  classes.jar AAR 0 resource native). Dampak +~168/+~126 KB per APK.
+  Binding tidak disentuh, tidak ada file biner baru. (Catatan: perubahan
+  build.gradle.kts ini adalah mandat terpisah dari koordinator atas
+  instruksi tambahan Malik, BUKAN pelanggaran aturan FIX-PROD gelombang
+  4 worker — worker 4 keliru menandainya karena tidak tahu worker 5 ada.)
+- TINDAK LANJUT: worker 6 dikirim 06:45 WIB untuk blokade final-override
+  (opsi A: fake implementasikan MusicTodayInterface bila production
+  mengizinkan; opsi B: tambah `open` hanya pada 4 method itu di binding
+  generate sebagai FIX-PROD + peringatan regenerate). Belum selesai saat
+  entri ini ditulis.
+- Status: 9 commit lokal sejak 1031a05 (HEAD c38ec4b), tree bersih, BELUM
+  di-push — menunggu worker 6, baru main agent push + baca log CI.
+  Yang masih butuh CI: kompilasi :app:compileDebugUnitTestKotlin, eksekusi
+  + kelulusan semua tes, build sukses dengan @aar, APK berisi
+  lib/<abi>/libjnidispatch.so. Yang butuh perangkat: panggilan Rust pertama
+  tanpa UnsatisfiedLinkError; semua angka cold start/RAM.
+
+## Worker 6 — blokade final-override diperbaiki (2026-12-22 06:45-06:47 WIB)
+- Opsi B dipilih (terbukti production butuh class konkret `MusicToday`:
+  RustMusicRepository.kt:207, RustAudioSource.kt:83,
+  RustDownloadUrlProvider.kt:31, MusicTodayApp.kt:59,110 — opsi A butuh
+  refactor produksi, bukan minimal).
+- Commit e9d3184 FIX-PROD: `open` ditambah HANYA pada 4 method di binding
+  generate (audio:1701, download:1735, fallbackActive:1769, lyrics:1802)
+  + komentar MANUAL PATCH + PERINGATAN regenerate di atas `open class
+  MusicToday`. 10 method lain tetap final. Logika binding tidak diubah.
+  Diff binding: 14 insertions, 4 deletions — diverifikasi koordinator.
+- Commit 8bcd9d9: docstring 3 file tes diperbaiki (klaim "tanpa final"
+  yang salah diganti klaim benar). Sweep akhir: hanya 3 subclass
+  MusicToday(NoPointer), 5 situs override, semua kini meng-override method
+  open; tidak ada klaim "tanpa final" tersisa.
+- Status akhir gelombang: 11 commit lokal sejak 1031a05 (HEAD 8bcd9d9 +
+  ledger 4b990ed → HEAD akhir setelah entri ini), tree bersih, BELUM
+  di-push. Yang masih butuh CI: :app:compileDebugUnitTestKotlin hijau
+  (khususnya 3 file fake tanpa error final-override), testDebugUnitTest
+  hijau, build sukses dengan @aar, APK berisi lib/<abi>/libjnidispatch.so.

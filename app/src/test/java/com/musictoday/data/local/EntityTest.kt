@@ -186,7 +186,9 @@ class EntityTest {
 
         assertEquals(1, queryCount("favorites"))
         assertTrue(db.favoriteDao().isFavorite(songA.id))
-        assertEquals(listOf(songA), db.favoriteDao().getFavoriteSongs())
+        // DAO mengembalikan SongEntity — petakan ke model Song dulu:
+        // Song != SongEntity, assertEquals langsung selalu gagal.
+        assertEquals(listOf(songA), db.favoriteDao().getFavoriteSongs().map { it.toSong() })
     }
 
     // ---------- HistoryEntity ----------
@@ -282,8 +284,9 @@ class EntityTest {
         )
 
         assertEquals(2, queryCount("playlist_songs"))
-        assertEquals(listOf(songA), db.playlistSongDao().getSongsForPlaylist(id1))
-        assertEquals(listOf(songA), db.playlistSongDao().getSongsForPlaylist(id2))
+        // DAO mengembalikan SongEntity — petakan ke model Song dulu.
+        assertEquals(listOf(songA), db.playlistSongDao().getSongsForPlaylist(id1).map { it.toSong() })
+        assertEquals(listOf(songA), db.playlistSongDao().getSongsForPlaylist(id2).map { it.toSong() })
     }
 
     @Test
@@ -334,7 +337,8 @@ class EntityTest {
         db.queueDao().insert(QueueEntity(songId = songA.id, position = 0))
 
         assertEquals(2, queryCount("queue"))
-        assertEquals(listOf(songA, songB), db.queueDao().getQueueSongs())
+        // DAO mengembalikan SongEntity — petakan ke model Song dulu.
+        assertEquals(listOf(songA, songB), db.queueDao().getQueueSongs().map { it.toSong() })
         db.queueDao().clear()
         assertTrue(db.queueDao().getQueueSongs().isEmpty())
     }

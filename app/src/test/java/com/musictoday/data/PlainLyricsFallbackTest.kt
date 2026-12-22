@@ -31,7 +31,12 @@ import uniffi.musictoday_core.NoPointer
  * `RustDownloadUrlProviderTest` (konstruktor UniFFI "Only used for
  * tests"); `RustMusicRepository.lyrics` memakai `Dispatchers.IO`
  * (panggilan bridge blocking), jadi tes wiring memanggilnya dari
- * `runTest` dan menunggu hop ke thread IO nyata.
+ * `runTest` dan menunggu hop ke thread IO nyata. `lyrics()` di-generate
+ * UniFFI sebagai `override fun` tanpa `open` (final di Kotlin); method
+ * itu sengaja ditandai `open` secara manual di binding (lihat komentar
+ * di atas `open class MusicToday` di musictoday_core.kt) agar fake ini
+ * bisa meng-override-nya — bila binding di-regenerate, `open` itu
+ * harus diterapkan ulang, kalau tidak fake ini tidak lagi kompil.
  */
 class PlainLyricsFallbackTest {
 

@@ -24,14 +24,16 @@ import uniffi.musictoday_core.NoPointer
  * "com.musictoday.player.RustDownloadUrlProviderTest"` setelah blocker
  * Gradle teratasi.
  *
- * Fake bridge: [MusicToday] adalah `open class` hasil generate UniFFI
- * dan `download()` adalah `override fun` tanpa `final` (jadi terbuka
- * untuk di-override). Fake memakai konstruktor `MusicToday(NoPointer)`
- * yang memang disediakan UniFFI "Only used for tests" — tidak ada
- * pemanggilan native, tidak ada jaringan. Bila regenerasi UniFFI suatu
- * hari menandai `download()` sebagai `final`, fake ini tidak lagi
- * kompil dan provider harus bergantung pada interface, bukan kelas
- * konkret [MusicToday].
+ * Fake bridge: [MusicToday] adalah `open class` hasil generate UniFFI,
+ * TAPI `download()` di-generate sebagai `override fun` tanpa `open` —
+ * di Kotlin itu berarti final dan TIDAK bisa di-override. Karena itu
+ * `download()` sengaja ditandai `open` secara manual di binding
+ * (lihat komentar di atas `open class MusicToday` di
+ * musictoday_core.kt); bila binding di-regenerate, `open` itu harus
+ * diterapkan ulang, kalau tidak fake ini tidak lagi kompil. Fake
+ * memakai konstruktor `MusicToday(NoPointer)` yang memang disediakan
+ * UniFFI "Only used for tests" — tidak ada pemanggilan native, tidak
+ * ada jaringan.
  *
  * Konteks (LEDGER.md caveat I6): `availableFormats` TIDAK membawa URL
  * per format. `download_url` adalah file hasil resolve server (sampel

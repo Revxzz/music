@@ -91,7 +91,17 @@ fun parseLrc(raw: String): List<LyricsLine> {
                 0 -> 0
                 1 -> (fraction.toIntOrNull() ?: break) * 100
                 2 -> (fraction.toIntOrNull() ?: break) * 10
-                else -> fraction.take(3).toIntOrNull() ?: break
+                else -> {
+                    // Validasi dulu angka fraksi SELURUHNYA: fraksi yang
+                    // meluap Long (mis. 20 digit) adalah tag tak valid —
+                    // bila langsung take(3), overflow-nya tersembunyi dan
+                    // baris lolos dengan waktu yang salah (mis.
+                    // "[00:01.99999999999999999999]" jadi 1999 ms).
+                    // Fraksi 4-18 digit tetap dipotong ke 3 digit seperti
+                    // sebelumnya (ParseLrcTest).
+                    fraction.toLongOrNull() ?: break
+                    fraction.take(3).toInt()
+                }
             }
             times.add(min * 60_000 + sec * 1_000 + fractionMs)
             end = match.range.last + 1

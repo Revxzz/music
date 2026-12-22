@@ -1556,6 +1556,16 @@ public interface MusicTodayInterface {
 /**
  * The single entry point Kotlin constructs. One instance owns one
  * reqwest client; audio URLs are never cached (see `api.rs`).
+ *
+ * MANUAL PATCH (bukan hasil generate): `audio()`, `download()`,
+ * `lyrics()`, dan `fallbackActive()` ditandai `open` agar fake tes
+ * (`FakeMusicToday : MusicToday(NoPointer)`) bisa meng-override-nya —
+ * UniFFI meng-generate semuanya sebagai `override fun` tanpa `open`,
+ * yang di Kotlin berarti final dan tidak bisa di-override.
+ * PERINGATAN: file ini hasil generate UniFFI — bila binding
+ * di-regenerate, `open` pada keempat method itu HILANG dan harus
+ * diterapkan ulang, kalau tidak `:app:compileDebugUnitTestKotlin`
+ * gagal dengan "'x' is final and cannot be overridden".
  */
 open class MusicToday: Disposable, AutoCloseable, MusicTodayInterface
 {
@@ -1688,7 +1698,7 @@ open class MusicToday: Disposable, AutoCloseable, MusicTodayInterface
      * `GET /api/music/audio?id=...` — the only source of stream URLs.
      * Returns the best format (`track.best`) plus `expiresInSeconds`.
      */
-    @Throws(BridgeException::class)override fun `audio`(`id`: kotlin.String): SongStream {
+    @Throws(BridgeException::class) open override fun `audio`(`id`: kotlin.String): SongStream {
             return FfiConverterTypeSongStream.lift(
     callWithPointer {
     uniffiRustCallWithError(BridgeException) { _status ->
@@ -1722,7 +1732,7 @@ open class MusicToday: Disposable, AutoCloseable, MusicTodayInterface
      * `GET /api/download/v3?id=...&type=audio` — download info; never
      * cached, pre-selects audio-only Opus 71 kbps (see `api.rs`).
      */
-    @Throws(BridgeException::class)override fun `download`(`id`: kotlin.String): DownloadInfo {
+    @Throws(BridgeException::class) open override fun `download`(`id`: kotlin.String): DownloadInfo {
             return FfiConverterTypeDownloadInfo.lift(
     callWithPointer {
     uniffiRustCallWithError(BridgeException) { _status ->
@@ -1756,7 +1766,7 @@ open class MusicToday: Disposable, AutoCloseable, MusicTodayInterface
      * True if the last successful request came through the Local
      * (fallback) path — Kotlin shows a "mode cadangan" indicator.
      * Exposed as `fallbackActive()` in Kotlin.
-     */override fun `fallbackActive`(): kotlin.Boolean {
+     */ open override fun `fallbackActive`(): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     callWithPointer {
     uniffiRustCall() { _status ->
@@ -1789,7 +1799,7 @@ open class MusicToday: Disposable, AutoCloseable, MusicTodayInterface
      * `GET /api/music/lyrics?id=...&artist=...&title=...` — lyrics.
      * `artist` and `title` are REQUIRED by the API (400 otherwise).
      */
-    @Throws(BridgeException::class)override fun `lyrics`(`id`: kotlin.String, `artist`: kotlin.String, `title`: kotlin.String): Lyrics {
+    @Throws(BridgeException::class) open override fun `lyrics`(`id`: kotlin.String, `artist`: kotlin.String, `title`: kotlin.String): Lyrics {
             return FfiConverterTypeLyrics.lift(
     callWithPointer {
     uniffiRustCallWithError(BridgeException) { _status ->
