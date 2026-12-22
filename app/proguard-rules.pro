@@ -253,6 +253,27 @@
 # OkHttpNetworkFetcherServiceLoaderTarget masih ada.
 -keep class coil3.network.okhttp.internal.OkHttpNetworkFetcherServiceLoaderTarget { *; }
 -keep class coil3.network.okhttp.OkHttpNetworkFetcher { *; }
+# coil3.PlatformContext — -dontwarn BERTARGET (bukan global).
+# BUKTI: run CI #21 (50992447901, :app:minifyDebugWithR8, 2026-12-22)
+# gagal dengan SATU-SATUNYA missing class:
+# "R8: Missing class coil3.PlatformContext (referenced from:
+#  coil3.network.ConnectivityChecker
+#  coil3.network.okhttp.OkHttpNetworkFetcher$OkHttpNetworkFetcherFactory$9
+#  .invoke(coil3.PlatformContext) and 1 other context)"
+# (raw log baris 548; 4 sebutan di log, semuanya class yang sama —
+# klaim "duplicate class coil 3.3.0" / "missing coil3 classes" jamak
+# dari laporan browser lama adalah PALSU, abaikan).
+# Penyebab: di Coil 3, PlatformContext adalah TYPEALIAS untuk
+# android.content.Context (bukan class nyata) — classes.jar
+# coil-core-android-3.0.4.aar hanya memuat
+# coil3/PlatformContextKt.class, TIDAK ADA coil3/PlatformContext.class.
+# Referensinya di bytecode network-fetcher (coil-network-okhttp 3.0.4)
+# adalah phantom yang ditandai R8. Runtime AMAN: typealias = Context
+# yang sudah ada di Android, tidak ada class yang hilang di runtime.
+# Preseden pola yang sama: -dontwarn java.awt.** di §5.1 (run
+# 50923301151). -dontwarn ini hanya untuk satu class ini — error R8
+# lain tetap terlihat dan harus diperbaiki.
+-dontwarn coil3.PlatformContext
 
 # ---------------------------------------------------------------------
 # 5.7  Compose / Navigation / ViewModel (R15).

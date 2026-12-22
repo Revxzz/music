@@ -828,6 +828,12 @@ class PlayerViewModelTest {
     fun nextTanpaArgumenDiUjungAntreanBenarBenarMenghentikanPlayback() = runVmTest {
         // Pembeda F3: null karena UJUNG antrean (bukan antrean kosong) —
         // repository sudah stop, jadi isPlaying false DAN stop dipanggil.
+        // Total stopCalls 2, bukan 1: next() pertama sudah stop sekali
+        // (nextWithStream/nextInternal menghentikan lagu yang sedang
+        // jalan sebelum memutar lagu berikut — perilaku yang
+        // didokumentasikan di PlayerViewModel.next(id)), lalu next()
+        // kedua di ujung antrean stop sekali lagi. Hitungan lama (1)
+        // melupakan stop pertama itu.
         val player = FakePlayer()
         val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
         val vm = newViewModel(threeSongRepo(), playerRepo)
@@ -840,7 +846,7 @@ class PlayerViewModelTest {
         vm.next()
 
         assertFalse(vm.uiState.value.isPlaying)
-        assertEquals(1, player.stopCalls)
+        assertEquals(2, player.stopCalls)
     }
 
     // ---- UX-07: autoplay saat tap + lagu berikutnya otomatis ----
@@ -1277,7 +1283,11 @@ class PlayerViewModelTest {
         val audioSource = MapAudioSource()
         val player = FakePlayer()
         val playerRepo = PlayerRepository(audioSource, player, FakeScheduler())
-        val vm = newQueueViewModel(playerRepo)
+        // newViewModel(repo, ...) — BUKAN newQueueViewModel: helper itu
+        // membuat threeSongRepo() sendiri, sehingga repo.audioCalls yang
+        // diassert di bawah tidak pernah terisi (instansi repo yang
+        // dipakai VM berbeda dari yang dipegang tes).
+        val vm = newViewModel(repo, playerRepo)
 
         vm.setQueue(listOf("song-1", "song-2", "song-3"))
         vm.togglePlayPause()
@@ -1307,7 +1317,11 @@ class PlayerViewModelTest {
         val audioSource = MapAudioSource()
         val player = FakePlayer()
         val playerRepo = PlayerRepository(audioSource, player, FakeScheduler())
-        val vm = newQueueViewModel(playerRepo)
+        // newViewModel(repo, ...) — BUKAN newQueueViewModel: helper itu
+        // membuat threeSongRepo() sendiri, sehingga repo.audioCalls yang
+        // diassert di bawah tidak pernah terisi (instansi repo yang
+        // dipakai VM berbeda dari yang dipegang tes).
+        val vm = newViewModel(repo, playerRepo)
 
         vm.setQueue(listOf("song-1", "song-2", "song-3"), startIndex = 2)
         vm.togglePlayPause()
@@ -1354,7 +1368,11 @@ class PlayerViewModelTest {
         val audioSource = MapAudioSource()
         val player = FakePlayer()
         val playerRepo = PlayerRepository(audioSource, player, FakeScheduler())
-        val vm = newQueueViewModel(playerRepo)
+        // newViewModel(repo, ...) — BUKAN newQueueViewModel: helper itu
+        // membuat threeSongRepo() sendiri, sehingga repo.audioCalls yang
+        // diassert di bawah tidak pernah terisi (instansi repo yang
+        // dipakai VM berbeda dari yang dipegang tes).
+        val vm = newViewModel(repo, playerRepo)
 
         vm.setQueue(listOf("song-1", "song-2", "song-3"))
         vm.togglePlayPause()

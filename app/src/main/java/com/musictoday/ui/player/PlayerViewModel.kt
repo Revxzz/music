@@ -103,7 +103,10 @@ private fun formatDuration(seconds: Long): String =
  *   state `error` — bukan hanya kegagalan dari `player.play()` milik
  *   ViewModel sendiri. Pesan error yang ditampilkan adalah pesan
  *   Indonesia dari repository; catch lokal hanya memakai pesan fallback
- *   bila jalur itu kosong.
+ *   bila jalur itu kosong. Kolektor hanya memiliki error playback:
+ *   emisi null (nilai awal / play sukses) tidak menghapus error muat
+ *   lagu dari [load] — null hanya menghapus error playback yang
+ *   sedang tampil (lihat komentar di init).
  * - Antrean/shuffle/repeat (N3): [setQueue], [toggleShuffle],
  *   [toggleRepeatMode], [next]/[previous] tanpa argumen memakai antrean
  *   in-memory milik [PlayerRepository] (terpisah dari antrean Room).
@@ -264,9 +267,30 @@ class PlayerViewModel(
         // I2: amati jalur error bersama milik repository — kegagalan dari
         // PlaybackService (jalur background) tampil di state error juga.
         // Play yang sukses menghapus error (playbackError jadi null).
+        // Kolektor HANYA memiliki error playback: emisi null (nilai awal
+        // StateFlow, atau play sukses) TIDAK boleh menghapus error muat
+        // lagu dari load() — dulu emisi null awal ini menimpa error
+        // "Gagal memuat lagu" yang baru diset load() di init, sehingga
+        // tes memuatGagalMenampilkanPesanErrorIndonesiaBukanCrash gagal
+        // (assertNotNull error) di bawah UnconfinedTestDispatcher, dan
+        // di produksi pun emisi null yang sama bisa menghapus error muat
+        // lagu yang sedang tampil (mis. play sukses di background
+        // setelah load gagal). Karena itu kolektor mengingat error
+        // playback terakhir yang diterapkannya; null hanya menghapus
+        // error yang sedang tampil bila error itu memang error playback.
+        var lastPlaybackError: String? = null
         viewModelScope.launch {
             player.playbackError.collect { error ->
-                _uiState.update { it.copy(error = error) }
+                if (error != null) {
+                    lastPlaybackError = error
+                    _uiState.update { it.copy(error = error) }
+                } else if (lastPlaybackError != null) {
+                    val shown = lastPlaybackError
+                    lastPlaybackError = null
+                    _uiState.update { current ->
+                        if (current.error == shown) current.copy(error = null) else current
+                    }
+                }
             }
         }
         // N3: amati state shuffle/repeat milik repository.

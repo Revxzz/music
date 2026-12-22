@@ -1511,3 +1511,100 @@ satu gelombang datar, semua selesai, tidak ada yang macet. Commit lokal
 - Upload .so via browser Malik: arm64 SELESAI (commit dc49490, 13:23 WIB);
   armv7 + 2 PNG masih antre saat laporan ini ditulis. Run #16 tidak
   memuat .so baru (dc49490 datang sesudah d4bb9265).
+
+## 2026-12-22 — Run #21 GAGAL di R8: missing class coil3.PlatformContext (perbaikan -dontwarn tertarget)
+- Run #21 (50992447901, head 7f55294, 13:43 WIB): kompilasi + KSP lolos,
+  453 tes jalan penuh tanpa hang (5 gagal PlayerViewModelTest), lalu
+  :app:minifyDebugWithR8 GAGAL dengan SATU-SATUNYA missing class:
+  `coil3.PlatformContext` (raw log baris 548; 4 sebutan, semua class
+  yang sama). Klaim "duplicate class coil 3.3.0" / "missing coil3
+  classes" jamak dari laporan browser lama PALSU — abaikan.
+- Penyebab: PlatformContext adalah typealias untuk android.content.Context
+  di Coil 3 — classes.jar coil-core-android-3.0.4.aar hanya memuat
+  coil3/PlatformContextKt.class, TIDAK ADA coil3/PlatformContext.class.
+  Referensi dari bytecode OkHttpNetworkFetcher adalah phantom R8; runtime
+  aman (typealias = Context). Perbaikan: `-dontwarn coil3.PlatformContext`
+  BERTARGET di app/proguard-rules.pro §5.6 (pola sama seperti
+  -dontwarn java.awt.** §5.1, run 50923301151). TIDAK ada -dontwarn
+  global / -ignorewarnings. R8 hanya bisa dibuktikan CI (run berikutnya).
+
+## 2026-12-22 — Run #21: 4 tes PlayerViewModelTest diperbaiki (Worker 2) — SEMUA BUG TES, bukan bug aplikasi
+- Run #21 (50992447901, head 7f55294): 5 tes gagal, semua AssertionError di
+  PlayerViewModelTest.kt:248 (baris definisi runVmTest — BUKAN lokasi assert
+  sebenarnya). Raw log tidak memuat pesan assert / XML laporan, jadi lokasi
+  assert dipastikan dari penelusuran kode (badan tes + PlayerViewModel +
+  PlayerRepository), bukan dari nomor baris log. Tes ke-5
+  (memuatGagalMenampilkanPesanErrorIndonesiaBukanCrash) BUKAN bagian ini.
+- (1) nextTanpaArgumenDiUjungAntreanBenarBenarMenghentikanPlayback — BUG TES:
+  mengassert stopCalls == 1, padahal next() pertama SUDAH stop sekali
+  (nextWithStream → nextInternal menghentikan lagu yang sedang jalan sebelum
+  memutar lagu berikut — perilaku yang didokumentasikan di KDoc
+  PlayerViewModel.next(id)), lalu next() kedua di ujung antrean stop sekali
+  lagi (PlayerRepository.step, stop=true). Total benar = 2. Bukti silang:
+  tes saudara nextTanpaArgumenDiUjungAntreanRepeatOffMenghentikanPlayback
+  (alur sama, tanpa assert stopCalls) LOLOS di run #21 — jadi advance +
+  isPlaying=false di ujung antrean sudah benar; satu-satunya assert yang
+  bisa gagal di sini adalah stopCalls. Perbaikan: assertEquals(2, ...) +
+  komentar pembenaran; TIDAK ada assert dihapus/dilonggarkan.
+- (2–4) next/previous/onSongFinished …DenganTrackMetaMiss_hanyaSatuPanggilanAudio
+  — BUG TES (ketiganya, pola sama): tes memegang `val repo = threeSongRepo()`
+  lalu membuat VM lewat `newQueueViewModel(playerRepo)`, padahal helper itu
+  membuat threeSongRepo() SENDIRI (baris ~625–628) dan membuang repo yang
+  dipegang tes. Akibatnya `repo.audioCalls` yang diassert selalu [] — VM
+  tidak pernah memakai instansi repo itu — jadi assert
+  `assertEquals(listOf("song-2"), repo.audioCalls)` pasti gagal, sementara
+  assert judul/isPlaying/audioSource.calls (yang memakai objek bersama)
+  lolos. Bukti silang: tes saudara nextTanpaArgumenDenganTrackMetaAda_
+  tetapSatuPanggilanAudio (memakai newViewModel(repo, playerRepo)) LOLOS.
+  Perbaikan: ketiga tes memakai `newViewModel(repo, playerRepo)` supaya VM
+  memakai repo yang dipegang tes; helper newQueueViewModel tidak diubah
+  (pemakai lain tidak memegang repo). Setelah perbaikan, jejak tiap tes
+  lengkap: next kedua di (2) mem-prefetch song-3 → audioCalls
+  [song-2, song-3]; (3) dan (4) tetap [song-2].
+- TIDAK ada perubahan kode produksi: advance()/previous()/onSongFinished()
+  + peek/prefetch/nextWithStream + sinkronisasi orderPos di
+  PlayerRepository.playInternal sudah benar (posisi antrean maju lewat
+  playInternal, bukan hanya lewat step()).
+- BELUM TERBUKTI lolos: Gradle tidak bisa jalan di VM ini (blocker socket
+  Java→Java, temuan 2026-12-21) — pembuktian hanya CI run berikutnya.
+
+## 2026-12-22 — Run #21: 1 dari 5 tes gagal diperbaiki (Worker 3) — kolektor I2 menimpa error muat lagu
+- Tes: `memuatGagalMenampilkanPesanErrorIndonesiaBukanCrash`
+  (PlayerViewModelTest.kt:356). Run #21: AssertionError di frame runVmTest
+  (:248) — pesan assert TIDAK ada di raw log, jadi penyebab dipastikan
+  dari penelusuran kode, bukan dari pesan XML (XML laporan tes tidak ada
+  di repo). Klasifikasi: BUG APLIKASI, bukan tes yang salah — tes
+  meng-assert perilaku yang memang dimaksud ("Muat info lagu; gagal →
+  pesan error, bukan crash") dan TIDAK diubah sama sekali.
+- Akar masalah (deterministik di bawah UnconfinedTestDispatcher):
+  `PlayerViewModel.init` memanggil `load()` dulu — `repository.audio(id)`
+  melempar `RuntimeException("API mati")`, catch menyetel
+  `error = "Gagal memuat lagu. Periksa koneksi lalu coba lagi."` — lalu
+  kolektor I2 yang diluncurkan sesudahnya langsung menerima emisi awal
+  `playbackError` (= `null`, nilai awal StateFlow) dan tanpa syarat
+  menyalinnya ke `uiState.error`, MENGHAPUS error muat lagu yang baru
+  diset. Tes membaca state → `assertNotNull(state.error)` gagal.
+  Di produksi dengan dispatcher nyata urutannya kebetulan aman (load
+  selesai setelah emisi awal), tapi cacatnya laten: emisi null apa pun
+  dari playbackError (mis. play sukses di background setelah load gagal)
+  bisa menghapus error muat lagu yang sedang tampil.
+- Perbaikan (produksi, PlayerViewModel.kt init, ~baris 267-297): kolektor
+  I2 HANYA memiliki error playback — ia mengingat `lastPlaybackError`
+  terakhir yang diterapkannya; emisi null hanya menghapus `uiState.error`
+  bila error yang tampil memang error playback itu, bila tidak dibiarkan
+  (error muat lagu selamat). Emisi non-null tetap menampilkan error
+  playback seperti dulu (tes I2 734/756 tidak berubah perilakunya).
+  KDoc I2 diperbarui dengan aturan kepemilikan ini.
+- Harness runVmTest BUKAN penyebab: `finally` membatalkan viewModelScope
+  SETELAH `body()` selesai (setelah semua assert) — sebelum cleanup
+  `advanceUntilIdleOr` runTest, bukan sebelum badan tes; bila harness
+  yang salah, gejalanya CancellationException/hang, bukan AssertionError.
+  Bukti: run #21 jalan penuh 2m35s tanpa hang (perbaikan cd18f73
+  terbukti), 448 tes lain dengan harness yang sama lolos, ke-5 gagal
+  semuanya AssertionError di assert — bukan di cleanup.
+- TIDAK disentuh: 4 tes lain (next/previous/onSongFinished TrackMetaMiss
+  + next di ujung antrean) — tugas worker lain; file tes tidak diubah;
+  tidak ada assert yang dihapus/dilonggarkan.
+- BELUM TERBUKTI: kompilasi + lolos tes HANYA bisa dibuktikan CI
+  (Gradle tidak bisa jalan di VM ini; tidak ada kotlinc lokal). Perlu
+  run CI berikutnya.
