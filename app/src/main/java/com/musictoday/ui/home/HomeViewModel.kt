@@ -71,10 +71,34 @@ class HomeViewModel(private val repository: MusicRepository) : ViewModel() {
                 // explore/charts bersifat pelengkap (best-effort) — gagal
                 // atau success=false → grupnya tidak tampil, bukan Error,
                 // supaya Home tetap berguna bila satu endpoint bermasalah.
-                val homeDeferred = async { repository.home() }
+                // BUG (gelombang perbaikan tes 2026-12-22, CI run 50933865595):
+                // exception yang lolos dari blok `async` membatalkan Job
+                // induk (structured concurrency): bila home() melempar,
+                // anak async gagal -> induk (launch load()) dibatalkan ->
+                // `await()` bisa melempar CancellationException, bukan
+                // exception asli, lalu catch CancellationException di bawah
+                // melemparnya ulang sebagai "bukan error" sehingga state
+                // macet di Loading tanpa tombol coba lagi. Kelima tes
+                // error-path gagal karena ini; explore/charts lolos karena
+                // loadExtraSections menelan exception DI DALAM blok async
+                // sehingga anak tak pernah gagal. Karena itu exception home
+                // ditangkap di dalam async dan dibawa sebagai Result: anak
+                // tidak pernah gagal, induk tidak dibatalkan, dan
+                // getOrThrow() melempar exception asli di dalam try di
+                // bawah, yang dipetakan ke Error. CancellationException
+                // diteruskan apa adanya (bukan Error) — lihat catch bawah.
+                val homeDeferred = async {
+                    try {
+                        Result.success(repository.home())
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                }
                 val exploreDeferred = async { loadExtraSections { repository.explore() } }
                 val chartsDeferred = async { loadExtraSections { repository.charts() } }
-                val response = homeDeferred.await()
+                val response = homeDeferred.await().getOrThrow()
                 // Baca flag fallback setiap kali muat — termasuk saat
                 // respons error (success=false) maupun saat home() melempar,
                 // karena fallback bisa sudah aktif dari request sebelumnya.

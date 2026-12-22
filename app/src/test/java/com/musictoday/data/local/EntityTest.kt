@@ -170,9 +170,16 @@ class EntityTest {
         // Bila proposal FK cascade (docs/analysis/fixes/
         // room-foreign-keys-indices.md) diterapkan, versi naik ke v3
         // dan angka di sini harus ikut diubah.
-        assertEquals(2, MusicDatabase::class.java.getAnnotation(
-            androidx.room.Database::class.java,
-        )?.version)
+        //
+        // Versi dibaca dari PRAGMA user_version di DB yang sudah
+        // dibuka, BUKAN dari refleksi anotasi @Database: anotasi itu
+        // ber-retensi BINARY (lihat referensi API Android), jadi
+        // getAnnotation() selalu mengembalikan null saat runtime dan
+        // assertEquals(2, null) selalu gagal — padahal versi produksi
+        // memang 2. Room/SQLiteOpenHelper menulis versi @Database ke
+        // user_version saat DB dibuat, jadi ini tetap membuktikan
+        // versi skema runtime yang sebenarnya.
+        assertEquals(2, querySingleInt("PRAGMA user_version"))
     }
 
     // ---------- FavoriteEntity ----------
@@ -425,10 +432,15 @@ class EntityTest {
             assertEquals("tabel $table harus ada", table, sql)
         }
         // Tidak ada tabel kejutan di luar ketujuh itu (selain tabel
-        // internal Room: room_master_table + indeks sqlite_sequence).
+        // internal Room: room_master_table + indeks sqlite_sequence —
+        // dan tabel platform android_metadata, yang dibuat lapisan
+        // SQLite Android sendiri saat koneksi dibuka
+        // (SQLiteConnection.setLocaleFromConfiguration), bukan oleh
+        // aplikasi/Room).
         val count = querySingleInt(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' " +
-                "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'room_%'",
+                "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'room_%' " +
+                "AND name != 'android_metadata'",
         )
         assertEquals(7, count)
     }

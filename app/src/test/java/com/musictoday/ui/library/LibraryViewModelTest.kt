@@ -7,8 +7,8 @@ import com.musictoday.data.local.DownloadStatus
 import com.musictoday.data.local.LibraryRepository
 import com.musictoday.data.local.MusicDatabase
 import com.musictoday.data.local.Song
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.StandardTestDispatcher
-import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -23,14 +23,21 @@ import org.robolectric.RobolectricTestRunner
 /**
  * Tes LibraryViewModel (Task 5 — fix pass N2).
  *
- * Memakai Room in-memory + [LibraryRepository] asli seperti
+ * Tes memakai [androidx.room.Room] in-memory + [LibraryRepository] asli seperti
  * [com.musictoday.data.local.LibraryTest]: LibraryRepository adalah class
  * konkret (bukan interface), jadi tidak bisa di-fake lewat subclass —
  * repository asli di atas DB in-memory adalah pola yang paling sesuai repo.
  *
- * BELUM TERVERIFIKASI: Gradle tidak bisa dijalankan di VM ini (blocker
- * approval, Malik belum memutuskan), jadi tes ini ditulis tapi belum pernah
- * dieksekusi.
+ * PENTING — jangan pakai `advanceUntilIdle()` di tes ini: DAO suspend Room
+ * melompat ke query executor Room (thread latar sungguhan) yang tidak
+ * terlihat oleh TestScheduler, jadi advanceUntilIdle kembali sementara
+ * refresh() ViewModel masih menggantung di thread itu, lalu assertion
+ * membaca state yang masih loading/kosong. Itulah penyebab 6 kegagalan di
+ * CI run 50933865595 (semua assertion pertama setelah advanceUntilIdle).
+ * Sebagai gantinya tes menunggu StateFlow ([awaitLoaded]/[awaitReload]):
+ * body tes ikut tersuspensi sampai Room menyelesaikan query dan coroutine
+ * ViewModel melanjutkan — pola yang sama dengan pemanggilan suspend
+ * langsung di [com.musictoday.data.local.LibraryTest] yang lolos.
  */
 @RunWith(RobolectricTestRunner::class)
 class LibraryViewModelTest {
@@ -80,7 +87,7 @@ class LibraryViewModelTest {
     @Test
     fun init_libraryKosong_semuaBagianKosong() = runTest {
         val vm = LibraryViewModel(repository, StandardTestDispatcher(testScheduler))
-        advanceUntilIdle()
+        awaitLoaded(vm)
 
         val state = vm.uiState.value
         assertFalse(state.isLoading)
@@ -101,7 +108,7 @@ class LibraryViewModelTest {
         repository.markDownloaded(songA.id, "/data/data/com.musictoday/files/downloads/AAA111.opus")
 
         val vm = LibraryViewModel(repository, StandardTestDispatcher(testScheduler))
-        advanceUntilIdle()
+        awaitLoaded(vm)
 
         val state = vm.uiState.value
         assertFalse(state.isLoading)
@@ -119,12 +126,12 @@ class LibraryViewModelTest {
     @Test
     fun refresh_memuatUlangSetelahDataDitambah() = runTest {
         val vm = LibraryViewModel(repository, StandardTestDispatcher(testScheduler))
-        advanceUntilIdle()
+        awaitLoaded(vm)
         assertTrue(vm.uiState.value.favorites.isEmpty())
 
         repository.addFavorite(songA)
         vm.refresh()
-        advanceUntilIdle()
+        awaitReload(vm)
 
         assertEquals(listOf(songA), vm.uiState.value.favorites)
     }
@@ -134,13 +141,13 @@ class LibraryViewModelTest {
         repository.addFavorite(songA)
         repository.addFavorite(songB)
         val vm = LibraryViewModel(repository, StandardTestDispatcher(testScheduler))
-        advanceUntilIdle()
+        awaitLoaded(vm)
         // DAO getFavoriteSongs() ORDER BY addedAt DESC: songB (ditambah
         // belakangan) lebih dulu dari songA.
         assertEquals(listOf(songB, songA), vm.uiState.value.favorites)
 
         vm.removeFavorite(songA.id)
-        advanceUntilIdle()
+        awaitReload(vm)
 
         assertEquals(listOf(songB), vm.uiState.value.favorites)
         assertNull(vm.uiState.value.error)
@@ -151,11 +158,11 @@ class LibraryViewModelTest {
         val playlistId = repository.createPlaylist("Campuran")
         repository.addToPlaylist(playlistId, songA)
         val vm = LibraryViewModel(repository, StandardTestDispatcher(testScheduler))
-        advanceUntilIdle()
+        awaitLoaded(vm)
         assertEquals(1, vm.uiState.value.playlists.size)
 
         vm.deletePlaylist(playlistId)
-        advanceUntilIdle()
+        awaitReload(vm)
 
         assertTrue(vm.uiState.value.playlists.isEmpty())
         assertNull(vm.uiState.value.error)
@@ -173,10 +180,31 @@ class LibraryViewModelTest {
         val failingRepository = LibraryRepository(closedDb)
 
         val vm = LibraryViewModel(failingRepository, StandardTestDispatcher(testScheduler))
-        advanceUntilIdle()
+        awaitLoaded(vm)
 
         val state = vm.uiState.value
         assertFalse(state.isLoading)
         assertTrue(state.error?.startsWith("Gagal memuat library:") == true)
+    }
+
+    /**
+     * Tunggu muatan awal ViewModel selesai (isLoading=false).
+     * State awal memang loading=true, jadi first() ini hanya kembali
+     * setelah refresh() selesai — sukses maupun error.
+     */
+    private suspend fun awaitLoaded(vm: LibraryViewModel): LibraryUiState {
+        return vm.uiState.first { !it.isLoading }
+    }
+
+    /**
+     * Tunggu satu siklus muat ulang selesai (dipicu refresh(),
+     * removeFavorite(), atau deletePlaylist()): loading harus nyala dulu
+     * lalu mati. Menunggu `!isLoading` saja tidak cukup — state lama dari
+     * muatan sebelumnya sudah tidak-loading, jadi tes akan membaca state
+     * basi sebelum muat ulang berjalan.
+     */
+    private suspend fun awaitReload(vm: LibraryViewModel): LibraryUiState {
+        vm.uiState.first { it.isLoading }
+        return vm.uiState.first { !it.isLoading }
     }
 }

@@ -1,5 +1,6 @@
 package com.musictoday.ui.player
 
+import androidx.lifecycle.viewModelScope
 import com.musictoday.data.AlbumDetail
 import com.musictoday.data.ArtistDetail
 import com.musictoday.data.LyricsLine
@@ -16,6 +17,7 @@ import com.musictoday.player.StreamInfo
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.TestDispatcher
@@ -51,6 +53,14 @@ import uniffi.musictoday_core.SongStream
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlayerViewModelTest {
+
+    // VM terakhir yang dibuat factory — dibatalkan di tearDown supaya
+    // pengamat posisi PlayerViewModel (while(true) + delay(500) di
+    // viewModelScope, benar untuk produksi) tidak membuat runTest
+    // menggantung: selama watcher hidup, TestScheduler tak pernah idle.
+    // Lihat CI run 50933865595: log berhenti setelah LibraryViewModelTest
+    // tanpa baris baru >3 menit.
+    private var activeVm: PlayerViewModel? = null
 
     /** Fake MusicRepository: audio() dari map id -> SongStream, atau throw. */
     private class FakeMusicRepository(
@@ -202,6 +212,8 @@ class PlayerViewModelTest {
 
     @After
     fun tearDown() {
+        activeVm?.viewModelScope?.cancel()
+        activeVm = null
         Dispatchers.resetMain()
     }
 
@@ -250,6 +262,7 @@ class PlayerViewModelTest {
             initialQueueIndex = initialQueueIndex,
             playbackEnded = playbackEnded,
         )
+        activeVm = vm
         return vm to dispatcher
     }
 

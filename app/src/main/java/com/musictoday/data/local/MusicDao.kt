@@ -38,7 +38,10 @@ interface FavoriteDao {
 
     @Query(
         "SELECT s.* FROM songs s INNER JOIN favorites f ON s.id = f.songId " +
-            "ORDER BY f.addedAt DESC",
+            // addedAt beresolusi milidetik: dua favorit yang ditambah dalam
+            // milidetik yang sama seri — rowid (urutan sisip) memecah seri
+            // supaya "terbaru dulu" tetap deterministik.
+            "ORDER BY f.addedAt DESC, f.rowid DESC",
     )
     suspend fun getFavoriteSongs(): List<SongEntity>
 }

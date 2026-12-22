@@ -1346,3 +1346,27 @@ satu gelombang datar, semua selesai, tidak ada yang macet. Commit lokal
   TestDispatcher> + import TestDispatcher. Rust tidak tersentuh (cargo test
   136/0/20 diverifikasi ulang oleh Muse). Pembuktian kompilasi Kotlin hanya
   bisa lewat CI setelah push.
+
+## Perbaiki 13 tes gagal + hang runTest (gelombang 07:34 WIB, commit 65b5f11)
+- Log live run 50933865595 (dibaca browser Malik 07:34 WIB): kompilasi tes
+  BERHASIL pertama kalinya; tes jalan, minimal 13 GAGAL (EntityTest 2,
+  HomeViewModelTest 5, LibraryViewModelTest 6); langkah tes tampak macet
+  setelah baris log 134 (>3 menit tak maju).
+- Klasifikasi (disiapkan koordinator + 4 worker, diverifikasi Muse dari
+  diff + cargo test 136/0/20; tidak ada assertion yang dihapus/dilemahkan):
+  * EntityTest 2x TES SALAH: versi DB via refleksi anotasi @Database
+    (retensi BINARY -> selalu null) diganti PRAGMA user_version (tetap
+    menuntut 2); hitungan tabel mengecualikan android_metadata (tetap 7).
+  * HomeViewModelTest 5x BUG APLIKASI (satu akar): exception home() dari
+    blok async membatalkan Job induk -> state macet di Loading, bukan
+    Error. Perbaikan: exception ditangkap di dalam async, dibawa sebagai
+    Result, getOrThrow() di dalam try; CancellationException asli tetap
+    diteruskan. Tes tidak diubah.
+  * LibraryViewModelTest 6x HARNESS SALAH: DAO Room berjalan di thread
+    nyata tak terlihat TestScheduler, advanceUntilIdle kembali terlalu
+    dini. Diganti awaitLoaded/awaitReload (StateFlow.first isLoading).
+    + MusicDao: ORDER BY addedAt DESC, rowid DESC (tie-break milidetik).
+  * Hang: tearDown PlayerViewModelTest kini membatalkan viewModelScope VM
+    terakhir — watcher posisi while(true)+delay(500) membuat runTest tak
+    pernah idle. Loop produksi tidak diubah.
+- Pembuktian akhir lewat CI setelah push (commit 65b5f11).
