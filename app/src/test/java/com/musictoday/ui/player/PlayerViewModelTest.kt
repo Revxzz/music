@@ -18,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.test.TestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -235,7 +236,7 @@ class PlayerViewModelTest {
         initialQueue: List<QueueTrack> = emptyList(),
         initialQueueIndex: Int = 0,
         playbackEnded: Flow<String>? = null,
-    ): Pair<PlayerViewModel, UnconfinedTestDispatcher> {
+    ): Pair<PlayerViewModel, TestDispatcher> {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)
         val vm = PlayerViewModel(

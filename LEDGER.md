@@ -1285,3 +1285,64 @@ satu gelombang datar, semua selesai, tidak ada yang macet. Commit lokal
   di-push. Yang masih butuh CI: :app:compileDebugUnitTestKotlin hijau
   (khususnya 3 file fake tanpa error final-override), testDebugUnitTest
   hijau, build sukses dengan @aar, APK berisi lib/<abi>/libjnidispatch.so.
+
+## Build R8 BERHASIL + tes diperbaiki (2026-12-22 ~06:47 WIB)
+- CI run 50926788960 (commit 9f6ca40, fix R8 -dontwarn java.awt.**) SUCCESS
+  semua langkah hijau. Artifact "musictoday-debug-apks" 16.831.391 B
+  (~16,1 MB), turun dari 32.388.169 B (~30,9 MB) = -48%.
+  SHA-256 03755be7820f7b08044bd4fb3f92e16ccd6ae5c749adb47786951b0ce27e280d,
+  kedaluwarsa 2027-03-21. Ukuran per APK BELUM diukur (butuh unduh artifact
+  lewat browser Malik + Drive seperti sebelumnya).
+- Gelombang perbaiki tes selesai 06:47 WIB (koordinator + 6 worker, lokal
+  1031a05 -> c953562, 12 commit, tree bersih; diverifikasi Muse: cargo test
+  136/0/20, clippy 0, fmt bersih; diff binding hanya 4x `open` + komentar;
+  parseLrc perbaiki overflow fraksi; JNA jar -> 5.16.0@aar agar
+  libjnidispatch.so Android ikut terpaket; import coroutines-test 7 baris;
+  EntityTest 4 asersi dipetakan ke Song; Robolectric.buildApplication
+  diganti instansiasi langsung + onCreate()).
+  Push ke GitHub sukses (commit 7739b27); CI run 50931044121 BERJALAN —
+  run ini yang membuktikan kompilasi tes + tes lulus + build R8 + AAR.
+- Mandat Malik 06:38 WIB: "usahakan normal nanti pas dijalankan gaada bug"
+  — target tes bukan cuma kompilasi tapi benar-benar lulus di CI.
+
+## APK R8 diverifikasi dari file Malik (2026-12-22 07:05 WIB)
+- File musictoday-debug-apks__4__0_fekp.zip (16.831.391 B) = artifact run
+  50926788960 (commit 9f6ca40): SHA-256 03755be7... COCOK, zip utuh.
+- Ukuran per APK (Task 6, R8): arm64-v8a 10.905.018 B (~10,4 MiB, -47,0%
+  dari 20.567.273 B), armeabi-v7a 9.537.446 B (~9,1 MiB, -49,2% dari
+  18.789.097 B). Masih ~2x target ≤5 MB (arm64 2,08x, armv7 1,82x).
+  Dex 11 -> 2 file (stored 33,9 MB -> 15,25 MB, compressed 13,26 MB ->
+  6,56 MB); .so strip terkonfirmasi di dalam APK; arsc 606.780 -> 335.396 B.
+- PERINGATAN: kedua APK ini TIDAK mengandung libjnidispatch.so (build ini
+  sebelum fix AAR JNA di commit 7739b27) — risiko crash UnsatisfiedLinkError
+  di panggilan pertama ke Rust core. Malik ditanya: kirim APK ini sekarang
+  atau tunggu build run 50931044121 (sudah berisi AAR).
+
+## APK perbaikan diverifikasi dari file Malik (2026-12-22 07:10 WIB)
+- File musictoday-debug-apks__5__1_wpf1.zip (16.920.293 B) = artifact run
+  50931044121 (commit 7739b27): SHA-256 a1e3ab0c... COCOK, zip utuh.
+- Ukuran per APK: arm64-v8a 11.085.727 B (~10,6 MiB), armeabi-v7a
+  9.669.005 B (~9,2 MiB). Masih ~2x target ≤5 MB (arm64 2,11x, armv7 1,84x).
+- libjnidispatch.so TERKONFIRMASI ADA di kedua APK: arm64 168.328 B,
+  armv7 126.496 B — fix JNA AAR terbukti masuk; risiko crash
+  UnsatisfiedLinkError di panggilan pertama ke Rust core tertutup.
+  .so strip terkonfirmasi (3.780.896 / 2.413.320 B); dex 2 file.
+- APK dikirim ke Malik sebagai lampiran chat. Bukti tes unit benar-benar
+  lolos masih dibaca browser Malik dari log langkah Unit tests (status
+  "success" tidak cukup karena continue-on-error).
+
+## Perbaiki kompilasi PlayerViewModelTest (7 error terakhir, 2026-12-22 07:16 WIB)
+- Log CI run 50931044121 dibaca browser Malik: :app:compileDebugUnitTestKotlin
+  GAGAL, 0 tes dieksekusi — status "success" menipu karena continue-on-error.
+  Tersisa 7 error di 1 file PlayerViewModelTest.kt; 4 file lain sudah beres.
+- Akar masalah (diverifikasi terhadap sources jar coroutines-test 1.9.0):
+  UnconfinedTestDispatcher BUKAN kelas melainkan fungsi factory top-level
+  yang mengembalikan TestDispatcher (impl privat); pemakaian sebagai tipe di
+  return type baris 238 gagal resolve, dan 6 error dispatcher.scheduler
+  adalah kaskade dari tipe error itu. TestDispatcher.scheduler adalah API
+  resmi (abstract val), jadi pemakaian .scheduler tidak diubah.
+- Perbaikan (commit lokal 04b4392, 1 file, +2/-1): return type
+  Pair<PlayerViewModel, UnconfinedTestDispatcher> -> Pair<PlayerViewModel,
+  TestDispatcher> + import TestDispatcher. Rust tidak tersentuh (cargo test
+  136/0/20 diverifikasi ulang oleh Muse). Pembuktian kompilasi Kotlin hanya
+  bisa lewat CI setelah push.
