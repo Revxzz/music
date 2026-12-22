@@ -457,9 +457,18 @@ class PlaybackService : MediaSessionService() {
          * player; perubahan antrean saat paused baru tercermin di
          * notifikasi pada perubahan state berikutnya — menekan tombol
          * yang sudah basi tetap aman (`repository.next()` null = no-op).
+         *
+         * BENTUK OVERRIDE (perbaikan 2026-12-22): `override fun
+         * getAvailableCommands()` — BUKAN `override val availableCommands`.
+         * `ForwardingPlayer` (Java, media3-common 1.5.0) mendeklarasikan
+         * `public Commands getAvailableCommands()` sebagai METODE; kompilasi
+         * CI run #16 gagal dengan "'availableCommands' overrides nothing"
+         * pada bentuk `val`. Bentuk `fun` mencerminkan signature Java
+         * persis dan dikompilasi; pemanggil Kotlin tetap bisa memakai
+         * properti `availableCommands` (getter Java = properti di Kotlin).
          */
-        override val availableCommands: Media3Player.Commands
-            get() = super.availableCommands.buildUpon()
+        override fun getAvailableCommands(): Media3Player.Commands =
+            super.getAvailableCommands().buildUpon()
                 .addIf(
                     Media3Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
                     repository.peekNextId() != null,

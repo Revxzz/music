@@ -1492,3 +1492,22 @@ satu gelombang datar, semua selesai, tidak ada yang macet. Commit lokal
   (run #15 dibatalkan sebelum step 7). Masih butuh perangkat: smoke test,
   cold start + RAM. Workflow (timeout 20 mnt, upload mapping/usage/XML,
   hapus continue-on-error) masih menunggu perubahan via browser Malik.
+
+## 2026-12-22 — Run #16 GAGAL: 1 error kompilasi PlaybackService.kt:461 (KSP SUDAH LOLOS)
+- Run #16 (50988019805, head d4bb9265, 13:14 WIB, gagal 1m43s): BUKAN error
+  KSP — plugin KSP teresolusi (:app:kspDebugKotlin UP-TO-DATE). Perbaikan
+  KSP (Plugin Portal + mirror Google) TERBUKTI bekerja. Gagal di
+  :app:compileDebugKotlin, SATU-SATUNYA error:
+  `PlaybackService.kt:461:9 'availableCommands' overrides nothing`.
+  Step 6 (tes) gagal di compile yang sama — 0 tes tereksekusi.
+- Penyebab: C12 (889c01f) memakai `override val availableCommands` di
+  `SessionPlayer : ForwardingPlayer`. `ForwardingPlayer` media3-common
+  1.5.0 mendeklarasikan `getAvailableCommands()` sebagai METODE Java
+  (terverifikasi dari sources jar Google Maven) — bentuk `val` ditolak
+  kompiler Kotlin. Perbaikan: `override fun getAvailableCommands()`
+  (signature Java persis); `addIf` + `buildUpon()` terverifikasi ada di
+  1.5.0. Pemanggil Kotlin tetap bisa memakai properti `availableCommands`.
+  Kompilasi Kotlin HANYA bisa dibuktikan CI.
+- Upload .so via browser Malik: arm64 SELESAI (commit dc49490, 13:23 WIB);
+  armv7 + 2 PNG masih antre saat laporan ini ditulis. Run #16 tidak
+  memuat .so baru (dc49490 datang sesudah d4bb9265).
