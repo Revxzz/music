@@ -51,6 +51,15 @@ class PlayerRepositoryTest {
         var playCalls = 0
         var pauseCalls = 0
         var stopCalls = 0
+        /** B3: bila diisi, pause()/stop()/positionMs() melempar ini. */
+        var throwOnPause: Throwable? = null
+        var throwOnStop: Throwable? = null
+        var throwOnPositionMs: Throwable? = null
+        var positionMsValue: Long = 0L
+        /** D4: durasi yang dilaporkan (0 = tidak diketahui). */
+        var durationMsValue: Long = 0L
+        /** D4: posisi yang diminta seekTo, sesuai urutan panggilan. */
+        val seekCalls = mutableListOf<Long>()
 
         override fun setMediaUrl(url: String) {
             urls.add(url)
@@ -61,11 +70,25 @@ class PlayerRepositoryTest {
         }
 
         override fun pause() {
+            throwOnPause?.let { throw it }
             pauseCalls++
         }
 
         override fun stop() {
+            throwOnStop?.let { throw it }
             stopCalls++
+        }
+
+        override fun positionMs(): Long {
+            throwOnPositionMs?.let { throw it }
+            return positionMsValue
+        }
+
+        override fun durationMs(): Long = durationMsValue
+
+        override fun seekTo(positionMs: Long) {
+            seekCalls.add(positionMs)
+        }
         }
     }
 
@@ -985,5 +1008,218 @@ class PlayerRepositoryTest {
         assertEquals("song-1", repo.peekPreviousId())
         assertTrue(audio.calls.isEmpty())
         assertEquals("song-1", repo.previous())
+    }
+
+    // ---- B3: hardening pemutar — tiap kegagalan engine dicatat, bukan hilang ----
+    // L4: tiap tes memicu kegagalan lewat fake Player/AudioSource lalu
+    // membuktikan error Indonesia tercatat di playbackError (jalur yang
+    // diamati ViewModel) dan kontrak throw dipertahankan bila ada.
+
+    @Test
+    fun onPlaybackStartedMelempar_playTetapSuksesDanTanpaError() {
+        // Regresi B3: callback pemilik mesin yang melempar sempat
+        // mengubah play yang SUKSES jadi error + lemparan (playGuarded
+        // menangkap lemparan callback). Sekarang play sukses, error null.
+        val audio = FakeAudioSource(
+            StreamInfo(url = "https://example.com/stream1", expiresInSeconds = 3600, itag = 251)
+        )
+        val player = FakePlayer()
+        val repo = PlayerRepository(
+            audio, player, FakeScheduler(),
+            onPlaybackStarted = { throw RuntimeException("startService ditolak") },
+        )
+
+        repo.play("song-1")
+
+        assertEquals(1, player.playCalls)
+        assertTrue(repo.isPlaying)
+        assertNull(repo.playbackError.value)
+    }
+
+    @Test
+    fun onPlaybackStartedMelempar_markPlayingFromSessionTidakMelempar() {
+        // Jalur resume notifikasi (SessionPlayer.play) memakai callback
+        // yang sama — lemparannya tidak boleh membunuh resume.
+        val repo = PlayerRepository(
+            FakeAudioSource(
+                StreamInfo(url = "https://example.com/stream1", expiresInSeconds = 3600, itag = 251)
+            ),
+            FakePlayer(),
+            FakeScheduler(),
+            onPlaybackStarted = { throw RuntimeException("startService ditolak") },
+        )
+
+        repo.markPlayingFromSession()
+
+        assertTrue(repo.isPlaying)
+        assertNull(repo.playbackError.value)
+    }
+
+    @Test
+    fun positionMsMengembalikanNolBilaPlayerMelempar() {
+        // Posisi dibaca loop polling tanpa try/catch (LyricsScreen +
+        // pengamat posisi ViewModel): lemparan ExoPlayer di sini = crash
+        // coroutine polling. Didegradasi ke 0 (= posisi tak diketahui).
+        val player = FakePlayer().apply {
+            positionMsValue = 12_000
+            throwOnPositionMs = RuntimeException("ExoPlayer belum siap")
+        }
+        val repo = PlayerRepository(
+            FakeAudioSource(
+                StreamInfo(url = "https://example.com/stream1", expiresInSeconds = 3600, itag = 251)
+            ),
+            player,
+            FakeScheduler(),
+        )
+
+        assertEquals(0L, repo.positionMs)
+        player.throwOnPositionMs = null
+        assertEquals(12_000L, repo.positionMs)
+    }
+
+    @Test
+    fun pauseGagal_merekamErrorIndonesiaDanTetapMelempar() {
+        val player = FakePlayer()
+        val repo = PlayerRepository(
+            FakeAudioSource(
+                StreamInfo(url = "https://example.com/stream1", expiresInSeconds = 3600, itag = 251)
+            ),
+            player,
+            FakeScheduler(),
+        )
+        repo.play("song-1")
+        assertTrue(repo.isPlaying)
+        player.throwOnPause = RuntimeException("player mati")
+
+        assertThrows(RuntimeException::class.java) { repo.pause() }
+
+        assertEquals("Gagal menjeda lagu. Coba lagi.", repo.playbackError.value)
+        // Audio kemungkinan masih jalan — playing TIDAK boleh berbohong jadi false.
+        assertTrue(repo.isPlaying)
+        assertEquals(0, player.pauseCalls)
+    }
+
+    @Test
+    fun stopGagal_merekamErrorIndonesiaDanTetapMelempar() {
+        val player = FakePlayer()
+        val repo = PlayerRepository(
+            FakeAudioSource(
+                StreamInfo(url = "https://example.com/stream1", expiresInSeconds = 3600, itag = 251)
+            ),
+            player,
+            FakeScheduler(),
+        )
+        repo.play("song-1")
+        player.throwOnStop = RuntimeException("player mati")
+
+        assertThrows(RuntimeException::class.java) { repo.stop() }
+
+        assertEquals("Gagal menghentikan lagu. Coba lagi.", repo.playbackError.value)
+        assertTrue(repo.isPlaying)
+    }
+
+    @Test
+    fun nextStopGagal_merekamErrorDiPlaybackErrorLaluMelempar() {
+        // next(id) menghentikan lagu lama dulu (nextInternal): kegagalan
+        // stop itu sempat lolos mentah tanpa mengisi playbackError.
+        val player = FakePlayer()
+        val audio = FakeAudioSource(
+            StreamInfo(url = "https://example.com/stream1", expiresInSeconds = 3600, itag = 251),
+            StreamInfo(url = "https://example.com/stream2", expiresInSeconds = 3600, itag = 251),
+        )
+        val repo = PlayerRepository(audio, player, FakeScheduler())
+        repo.play("song-1")
+        assertTrue(repo.isPlaying)
+        player.throwOnStop = RuntimeException("player mati")
+
+        assertThrows(RuntimeException::class.java) { repo.next("song-2") }
+
+        assertNotNull(repo.playbackError.value)
+        assertTrue(repo.playbackError.value!!.contains("Gagal", ignoreCase = true))
+        assertEquals(1, player.playCalls) // lagu berikut TIDAK jadi diputar
+    }
+
+    @Test
+    fun sleepTimerHabisSaatPauseGagal_tetapMemanggilOnElapsed() {
+        // Aksi timer: pause() gagal tidak boleh membunuh onElapsed —
+        // UI harus tetap menghapus penanda timer, dan error tampil
+        // lewat playbackError yang sudah diisi pause().
+        val player = FakePlayer().apply { throwOnPause = RuntimeException("player mati") }
+        val scheduler = FakeScheduler()
+        val repo = PlayerRepository(
+            FakeAudioSource(
+                StreamInfo(url = "https://example.com/stream1", expiresInSeconds = 3600, itag = 251)
+            ),
+            player,
+            scheduler,
+        )
+        repo.play("song-1")
+        var elapsed = false
+        repo.setSleepTimer(30) { elapsed = true }
+
+        scheduler.fire() // tidak boleh melempar
+
+        assertTrue(elapsed)
+        assertEquals("Gagal menjeda lagu. Coba lagi.", repo.playbackError.value)
+
+    // ---- D4: seek + durasi + antrean urutan putar ----
+    // BELUM TERVERIFIKASI: Gradle tidak bisa dijalankan di VM ini.
+
+    @Test
+    fun seekTo_meneruskanPosisiKePlayer() {
+        val player = FakePlayer()
+        val repo = PlayerRepository(FakeAudioSource(), player, FakeScheduler())
+
+        repo.seekTo(30_000)
+
+        assertEquals(listOf(30_000L), player.seekCalls)
+    }
+
+    @Test
+    fun seekTo_dijepitKeDurasiDanNol() {
+        val player = FakePlayer().apply { durationMsValue = 120_000L }
+        val repo = PlayerRepository(FakeAudioSource(), player, FakeScheduler())
+
+        repo.seekTo(999_000)
+        repo.seekTo(-5_000)
+
+        assertEquals(listOf(120_000L, 0L), player.seekCalls)
+    }
+
+    @Test
+    fun seekTo_tanpaDurasiHanyaMenjagaBatasBawahNol() {
+        val player = FakePlayer() // durationMsValue 0 = durasi tidak diketahui
+        val repo = PlayerRepository(FakeAudioSource(), player, FakeScheduler())
+
+        repo.seekTo(-5_000)
+        repo.seekTo(45_000)
+
+        assertEquals(listOf(0L, 45_000L), player.seekCalls)
+    }
+
+    @Test
+    fun durationMs_meneruskanDurasiPlayer() {
+        val player = FakePlayer().apply { durationMsValue = 180_000L }
+        val repo = PlayerRepository(FakeAudioSource(), player, FakeScheduler())
+
+        assertEquals(180_000L, repo.durationMs)
+    }
+
+    @Test
+    fun queueInPlayOrder_tanpaShuffleSamaDenganQueue() {
+        val (repo, _, _) = repoWithQueue("song-1", "song-2", "song-3")
+
+        assertEquals(listOf("song-1", "song-2", "song-3"), repo.queueInPlayOrder)
+    }
+
+    @Test
+    fun queueInPlayOrder_shuffleMenaruhLaguSaatIniDiDepan() {
+        val (repo, _, _) = repoWithQueue("song-1", "song-2", "song-3", shuffleSeed = 0)
+        repo.setShuffleMode(true)
+
+        val order = repo.queueInPlayOrder
+
+        assertEquals("song-1", order.first())
+        assertEquals(setOf("song-1", "song-2", "song-3"), order.toSet())
     }
 }

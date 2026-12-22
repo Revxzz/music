@@ -15,6 +15,10 @@ now builds the client with Task 8 fallback ON (`with_fallback()`), and
 - `fallbackActive(): Boolean` — true if the last successful request came
   through the Local (fallback) path; Kotlin shows a "mode cadangan"
   indicator. False on a fresh client (no request yet).
+- `clearFallback()` — M3 (RUST3, gelombang F3): manual reset of the
+  fallback flag, for app start / pull-to-refresh / network change.
+  Resets automatically too: primary ytapi success (F5/B6) or a cache
+  hit on ytapi data (M1, F3). Kotlin call sites not yet wired (follow-up).
 - `audio(id: String): SongStream` — `GET /api/music/audio`, `track.best`
   + `expiresInSeconds` + `fetchedAtUnix` (bug M1, stamped by
   `YtapiClient::audio()`). Never cached (Rust side).
@@ -80,6 +84,18 @@ export ANDROID_NDK_HOME=$HOME/android-sdk/ndk/27.2.12479018
 cd core
 # both ABIs, release (minSdk 24 -> --platform 24)
 cargo ndk -t arm64-v8a -t armeabi-v7a --platform 24 build --release
+```
+
+> Alignment 16 KB (audit A6, 2026-12-22): flag linker
+> `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384` untuk kedua
+> target Android sudah ada di `.cargo/config.toml` repo root — JANGAN
+> hapus selama NDK masih r27 (default 16 KB baru di NDK r28; NDK r27
+> default 4096 untuk 32-bit ARM, itu sebabnya `.so` armv7 APK v4 gagal
+> alignment). Verifikasi tiap rebuild: `readelf -lW <so> | grep LOAD`
+> — semua segmen harus `align 2**14` (atau lebih), dan cek offset ZIP
+> `.so` di APK kelipatan 16384 (`zipalign -c -P 16 -v 4 <apk>`).
+
+```sh
 # regenerate the Kotlin binding (run from core/, cargo must be on PATH)
 ./bindgen/target/release/musictoday-bindgen generate \
   --library target/aarch64-linux-android/release/libmusictoday_core.so \

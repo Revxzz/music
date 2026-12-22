@@ -72,6 +72,15 @@ class AlbumViewModel(
                 _uiState.value = AlbumUiState.Error(
                     "Gagal memuat album: ${e.message ?: "kesalahan tidak diketahui"}",
                 )
+            } catch (e: LinkageError) {
+                // B6: sama seperti ArtistViewModel — kegagalan jembatan
+                // native (UnsatisfiedLinkError / NoClassDefFoundError)
+                // adalah Error, bukan Exception; tanpa ini, muat album
+                // crash saat bridge native gagal. Error fatal JVM lain
+                // (mis. OutOfMemoryError) sengaja tidak ditangkap.
+                _uiState.value = AlbumUiState.Error(
+                    "Gagal memuat album: ${e.message ?: "kesalahan tidak diketahui"}",
+                )
             }
         }
     }

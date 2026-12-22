@@ -192,6 +192,7 @@ impl LocalClient {
             return Err(Error::Api(ApiError {
                 message: format!("innertube: {err}"),
                 status: status.as_u16(),
+                success_false: false,
             }));
         }
         Ok(v)
@@ -254,6 +255,7 @@ impl LocalClient {
             Error::Api(ApiError {
                 message: "player gagal".to_string(),
                 status: 0,
+                success_false: false,
             })
         }))
     }
@@ -855,6 +857,7 @@ fn require_https_stream_url(url: &str, field: &str) -> Result<()> {
         Err(Error::Api(ApiError {
             message: format!("{field} bukan https (ditolak S-05): {shown}"),
             status: 0,
+            success_false: false,
         }))
     }
 }
@@ -874,6 +877,7 @@ pub fn parse_player_response(root: &Value, id: &str) -> Result<SongStream> {
                     .trim_end_matches(": ")
                     .to_string(),
                 status: 0,
+                success_false: false,
             }));
         }
     }
@@ -883,6 +887,7 @@ pub fn parse_player_response(root: &Value, id: &str) -> Result<SongStream> {
             return Err(Error::Api(ApiError {
                 message: "player: tidak ada streamingData".to_string(),
                 status: 0,
+                success_false: false,
             }))
         }
     };
@@ -914,6 +919,7 @@ pub fn parse_player_response(root: &Value, id: &str) -> Result<SongStream> {
         return Err(Error::Api(ApiError {
             message: "player: tidak ada stream audio".to_string(),
             status: 0,
+            success_false: false,
         }));
     }
     // Bukan audio/mp4 dulu, lalu bitrate tertinggi.

@@ -3,12 +3,16 @@ package com.musictoday.ui.search
 import com.musictoday.data.MusicRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -88,6 +92,39 @@ class SearchViewModelTest {
             }
             val full = sampleSearch(query, filter)
             return if (nullTopResult) full.copy(topResult = null) else full
+        }
+    }
+
+    /**
+     * Fake repository yang mengabaikan pembatalan untuk query yang gagal
+     * (B2): `search()` yang gagal dibungkus `NonCancellable` sehingga
+     * tetap melempar meski coroutine sudah dibatalkan — simulasi
+     * panggilan blocking (seperti `bridge.search()` Rust lewat
+     * `withContext(Dispatchers.IO)`). Query lain berhasil cepat dengan
+     * judul per-query ("Hasil untuk X") supaya hasil basi bisa dibedakan
+     * dari hasil baru.
+     */
+    private inner class NonCancellableFailingRepository(
+        private val failingQueries: Set<String>,
+        private val delayMillis: Long = 1_000,
+    ) : MusicRepository by NoopRepository {
+        override suspend fun search(query: String, filter: String?): SearchResponse {
+            if (query in failingQueries) {
+                withContext(NonCancellable) {
+                    delay(delayMillis)
+                    throw RuntimeException("timeout")
+                }
+            }
+            delay(100)
+            return SearchResponse(
+                success = true,
+                query = query,
+                filter = filter,
+                page = 1u,
+                continuation = null,
+                topResult = null,
+                results = listOf(sampleItem("id-$query", "Hasil untuk $query")),
+            )
         }
     }
 
@@ -556,5 +593,129 @@ class SearchViewModelTest {
         val state = viewModel.uiState.value
         assertTrue(state is SearchUiState.Success)
         assertEquals("Parade Hujan", (state as SearchUiState.Success).topResult?.title)
+    }
+
+    @Test
+    fun `repository melempar Error UnsatisfiedLinkError menjadi Error bukan crash`() = runTest {
+        setMain(this)
+        // B2: repository nyata turun ke UniFFI/JNI — kegagalan .so
+        // adalah Error, bukan Exception. Tanpa catch Throwable, Error
+        // ini lolos dari viewModelScope.launch -> uncaught -> runTest
+        // GAGAL. Tes ini membuktikan wiring, bukan cuma kode tertulis.
+        val fake = FakeMusicRepository(
+            searchError = UnsatisfiedLinkError("libmusictoday_core.so tidak ditemukan"),
+        )
+        val viewModel = SearchViewModel(fake, debounceMillis = 300)
+
+        viewModel.onQueryChange("payung teduh")
+        advanceTimeBy(300)
+        runCurrent()
+
+        val state = viewModel.uiState.value
+        assertTrue(state is SearchUiState.Error)
+        assertTrue((state as SearchUiState.Error).message.contains("Pencarian gagal"))
+    }
+
+    @Test
+    fun `error basi dari pencarian yang dibatalkan tidak menimpa hasil baru`() = runTest {
+        setMain(this)
+        // B2 (stale-error race): pencarian A gagal TAPI mengabaikan
+        // pembatalan (panggilan blocking) — lemparannya datang setelah
+        // pencarian B selesai. Tanpa guard ensureActive() di catch,
+        // Error basi itu menimpa Success B.
+        val fake = NonCancellableFailingRepository(failingQueries = setOf("payung"))
+        val viewModel = SearchViewModel(fake, debounceMillis = 300)
+        val seenStates = mutableListOf<SearchUiState>()
+        val collectJob = launch { viewModel.uiState.collect { seenStates.add(it) } }
+        runCurrent()
+
+        viewModel.onQueryChange("payung")
+        advanceTimeBy(300)
+        runCurrent()
+        assertEquals(SearchUiState.Loading, viewModel.uiState.value)
+
+        viewModel.onQueryChange("payung teduh")
+        advanceTimeBy(300)
+        runCurrent()
+        // B selesai (delay 100): Success B.
+        advanceTimeBy(200)
+        runCurrent()
+        val midState = viewModel.uiState.value
+        assertTrue(midState is SearchUiState.Success)
+        assertEquals(
+            "Hasil untuk payung teduh",
+            (midState as SearchUiState.Success).results[0].title,
+        )
+
+        // A melempar belakangan (t=1300): tidak boleh menimpa Success B.
+        advanceTimeBy(1_000)
+        runCurrent()
+        val state = viewModel.uiState.value
+        assertTrue(state is SearchUiState.Success)
+        assertEquals(
+            "Hasil untuk payung teduh",
+            (state as SearchUiState.Success).results[0].title,
+        )
+        assertTrue(
+            "Error basi sempat tampil: $seenStates",
+            seenStates.none { it is SearchUiState.Error },
+        )
+        collectJob.cancel()
+    }
+
+    @Test
+    fun `error basi tidak menimpa Idle saat query dihapus selagi pencarian berjalan`() = runTest {
+        setMain(this)
+        // B2: varian stale-error race yang sama — query dihapus saat
+        // pencarian A (gagal, mengabaikan pembatalan) masih berjalan:
+        // lemparan A yang datang belakangan tidak boleh mengubah Idle
+        // menjadi Error.
+        val fake = NonCancellableFailingRepository(failingQueries = setOf("payung"))
+        val viewModel = SearchViewModel(fake, debounceMillis = 300)
+        val seenStates = mutableListOf<SearchUiState>()
+        val collectJob = launch { viewModel.uiState.collect { seenStates.add(it) } }
+        runCurrent()
+
+        viewModel.onQueryChange("payung")
+        advanceTimeBy(300)
+        runCurrent()
+        assertEquals(SearchUiState.Loading, viewModel.uiState.value)
+
+        viewModel.onQueryChange("")
+        advanceTimeBy(300)
+        runCurrent()
+        assertEquals(SearchUiState.Idle, viewModel.uiState.value)
+
+        // A melempar belakangan (t=1300): Idle harus bertahan.
+        advanceTimeBy(1_000)
+        runCurrent()
+        assertEquals(SearchUiState.Idle, viewModel.uiState.value)
+        assertTrue(
+            "Error basi sempat tampil: $seenStates",
+            seenStates.none { it is SearchUiState.Error },
+        )
+        collectJob.cancel()
+    }
+
+    @Test
+    fun `retry setelah Error UnsatisfiedLinkError tetap Error bukan crash`() = runTest {
+        setMain(this)
+        // B2: retry() memakai jalur search() yang sama — Error dari
+        // native tidak boleh lolos dan crash, baik dari ketikan maupun
+        // dari tombol "Coba lagi".
+        val fake = FakeMusicRepository(
+            searchError = UnsatisfiedLinkError("libmusictoday_core.so tidak ditemukan"),
+        )
+        val viewModel = SearchViewModel(fake, debounceMillis = 300)
+
+        viewModel.onQueryChange("payung teduh")
+        advanceTimeBy(300)
+        runCurrent()
+        assertTrue(viewModel.uiState.value is SearchUiState.Error)
+
+        viewModel.retry()
+        runCurrent()
+        assertTrue(viewModel.uiState.value is SearchUiState.Error)
+        assertEquals(2, fake.searchCalls.size)
     }
 }

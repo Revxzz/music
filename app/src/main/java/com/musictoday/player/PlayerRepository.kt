@@ -38,6 +38,21 @@ interface Player {
      * kompilasi; implementasi ExoPlayer mengembalikan `currentPosition`.
      */
     fun positionMs(): Long = 0L
+
+    /**
+     * Durasi lagu saat ini (ms) — D4: batas atas progress bar + seek.
+     * Default 0 supaya fake [Player] lama di tes tetap kompilasi;
+     * implementasi ExoPlayer mengembalikan `duration` (0 bila belum
+     * diketahui / TIME_UNSET). 0 = "durasi tidak diketahui".
+     */
+    fun durationMs(): Long = 0L
+
+    /**
+     * Lompat ke posisi (ms) — D4: seek. Default no-op supaya fake lama
+     * tetap kompilasi; implementasi ExoPlayer memanggil
+     * `exoPlayer.seekTo(positionMs)`. Pemanggil menjepit ke [0, durasi].
+     */
+    fun seekTo(positionMs: Long) {}
 }
 
 /**
@@ -204,8 +219,20 @@ class PlayerRepository(
      * notifikasi. Default null: pemakaian lama/tes tidak berubah. Callback
      * TIDAK boleh melempar — pemanggil yang butuh startService defensif
      * (mis. batas background Android 12+) menangkap sendiri di dalamnya.
+     * B3: pemanggilan tetap dibungkus [notifyPlaybackStarted] — bila
+     * callback melempar juga, pemutaran tidak boleh berubah jadi error.
      */
     private val onPlaybackStarted: (() -> Unit)? = null,
+    /**
+     * D2 (2026-12-22): sumber audio lokal (file unduhan). Bila diisi,
+     * [resolveStream] memeriksa unduhan dulu: file ada → putar lokal
+     * tanpa jaringan; baris COMPLETED tapi file hilang → lempar
+     * [LocalFileMissingException] (error ramah, BUKAN fallback
+     * streaming diam-diam); tidak ada unduhan → streaming seperti
+     * sebelumnya. Default null: pemakaian lama/tes tanpa unduhan
+     * tidak berubah sedikit pun.
+     */
+    private val localAudioSource: LocalAudioSource? = null,
 ) {
     private val lock = Any()
 
@@ -216,6 +243,22 @@ class PlayerRepository(
     /** I2: error pemutaran terakhir, atau null bila tidak ada / sudah sukses. */
     private val _playbackError = MutableStateFlow<String?>(null)
     val playbackError: StateFlow<String?> = _playbackError.asStateFlow()
+
+    /**
+     * B3: beri tahu pemilik mesin bahwa pemutaran jalan, tanpa
+     * membiarkan lemparan callback merusak pemutaran. Sebelum B3,
+     * lemparan dari callback di [playInternal] ditangkap [playGuarded]
+     * dan mengubah play yang SUKSES jadi error + lemparan — pemutaran
+     * jalan tapi UI menampilkan "Gagal memutar". Kegagalan callback
+     * diabaikan diam-diam di sini; yang penting pemutaran tetap jalan.
+     */
+    private fun notifyPlaybackStarted() {
+        try {
+            onPlaybackStarted?.invoke()
+        } catch (_: Exception) {
+            // Callback pemilik mesin gagal — pemutaran tetap jalan.
+        }
+    }
 
     /** N3: shuffle aktif atau tidak. */
     private val _shuffleEnabled = MutableStateFlow(false)
@@ -257,9 +300,49 @@ class PlayerRepository(
      * Posisi playback saat ini (ms) dari player (L2 — sumber posisi nyata
      * untuk highlight lirik di [com.musictoday.ui.player.LyricsScreen]).
      * 0 bila player belum memutar / tidak melaporkan posisi.
+     *
+     * B3: player TIDAK BOLEH melempar ke pemanggil — posisi dibaca dari
+     * loop polling tanpa try/catch ([LyricsScreen] dan pengamat posisi
+     * [PlayerViewModel.startPositionWatch]), jadi satu lemparan dari
+     * ExoPlayer akan membunuh coroutine polling itu. Kegagalan baca
+     * posisi didegradasi ke 0 (= posisi tidak diketahui, sama seperti
+     * buffering — pengamat posisi tidak memajukan lagu).
      */
     val positionMs: Long
-        get() = player.positionMs()
+        get() = try {
+            player.positionMs()
+        } catch (_: Exception) {
+            0L
+        }
+
+    /**
+     * Durasi lagu saat ini (ms) dari player (D4 — batas atas progress
+     * bar + seek). 0 bila player belum memutar / tidak melaporkan durasi.
+     */
+    val durationMs: Long
+        get() = player.durationMs()
+
+    /**
+     * Antrean dalam urutan putar (D4 — tampilan antrean): sama dengan
+     * [queue] bila shuffle mati; bila shuffle hidup, lagu saat ini di
+     * depan diikuti sisa lagu yang diacak (urutan [playOrder]).
+     */
+    val queueInPlayOrder: List<String>
+        get() = synchronized(lock) { playOrder.map { queueIds[it] } }
+
+    /**
+     * Lompat ke posisi (ms) lagu saat ini (D4 — seek). Posisi dijepit
+     * ke [0, durasi] bila durasi diketahui; tanpa durasi, hanya batas
+     * bawah 0 yang dijaga. Tidak menyentuh antrean / status putar —
+     * lagu yang dijeda tetap dijeda, yang diputar tetap diputar dari
+     * posisi baru. Mendelegasikan ke [Player.seekTo] (ExoPlayer).
+     */
+    fun seekTo(positionMs: Long) {
+        val duration = durationMs
+        val clamped = if (duration > 0) positionMs.coerceIn(0L, duration)
+            else positionMs.coerceAtLeast(0L)
+        player.seekTo(clamped)
+    }
 
     /** ID lagu saat ini, atau null bila belum ada lagu yang diputar/dipilih. */
     val currentSongId: String?
@@ -278,6 +361,11 @@ class PlayerRepository(
      * Tanpa stack trace, tanpa detail teknis — hanya yang perlu user tahu.
      */
     fun errorMessageFor(error: Throwable): String = when (error) {
+        // D2: subclass IllegalStateException — HARUS di atas cabang
+        // IllegalStateException di bawah, kalau tidak pesan spesifik
+        // ini tidak pernah tercapai.
+        is LocalFileMissingException ->
+            "File lagu tidak ditemukan di perangkat. Unduh ulang lagu ini."
         is IOException -> "Gagal memutar lagu. Periksa koneksi internet lalu coba lagi."
         is IllegalStateException -> "Lagu tidak bisa diputar saat ini. Coba lagi nanti."
         is IllegalArgumentException -> "Lagu tidak bisa diputar saat ini. Coba lagi nanti."
@@ -376,7 +464,7 @@ class PlayerRepository(
         }
         // WIRING §4.1: beri tahu pemilik mesin bahwa pemutaran jalan
         // (dipanggil di luar lock; hanya di jalur sukses).
-        onPlaybackStarted?.invoke()
+        notifyPlaybackStarted()
         return info
     }
 
@@ -401,16 +489,50 @@ class PlayerRepository(
         synchronized(lock) {
             playing = true
         }
-        onPlaybackStarted?.invoke()
+        notifyPlaybackStarted()
     }
+
+    /**
+     * D2: true bila file lagu ini ada di perangkat (unduhan COMPLETED
+     * + file ada) — siap diputar offline. False bila tidak ada
+     * [localAudioSource] atau lagunya belum diunduh / file-nya hilang.
+     * Dipakai [com.musictoday.ui.player.PlayerViewModel.load] supaya
+     * metadata lagu lokal tidak wajib memanggil `audio()` (jaringan).
+     */
+    fun isLocallyAvailable(songId: String): Boolean =
+        localAudioSource?.isLocallyAvailable(songId) == true
+
+    /**
+     * D2: true bila unduhan lagu ini tercatat COMPLETED tapi file-nya
+     * sudah tidak ada di perangkat. Dipakai
+     * [com.musictoday.ui.player.PlayerViewModel.load] supaya pesan
+     * error-nya spesifik ("unduh ulang"), bukan "periksa koneksi".
+     */
+    fun isLocalFileMissing(songId: String): Boolean =
+        localAudioSource?.isFileMissing(songId) == true
 
     /**
      * Ambil + validasi stream, dipakai bersama [playInternal] dan
      * [resolveStreamForSession]: fetch (dengan retry #16) atau stream
      * yang dipasok pemanggil, refresh sekali bila hampir kedaluwarsa,
      * dan tolak URL kosong/blank sebelum menyentuh player.
+     *
+     * D2: bila [localAudioSource] diisi, unduhan diperiksa DULU
+     * (satu lookup) — sebelum stream yang dipasok pemanggil maupun
+     * fetch jaringan: file ada → kembalikan [StreamInfo] lokal
+     * (URI `file:`, tidak kedaluwarsa, tidak di-refresh); file hilang
+     * → lempar [LocalFileMissingException] tanpa menyentuh jaringan
+     * (tidak ada fallback streaming diam-diam); tidak diunduh →
+     * streaming seperti sebelumnya.
      */
     private fun resolveStream(songId: String, prefetched: StreamInfo? = null): StreamInfo {
+        localAudioSource?.let { local ->
+            when (val resolved = local.resolveLocal(songId)) {
+                is LocalResolution.Available -> return resolved.info
+                LocalResolution.Missing -> throw LocalFileMissingException(songId)
+                LocalResolution.NotDownloaded -> { /* streaming seperti biasa */ }
+            }
+        }
         // N9: stream yang dipasok dipakai apa adanya — tanpa getAudio.
         // Stream segar dari pemanggil tidak perlu di-fetch ulang; yang
         // hampir kedaluwarsa di-refresh sekali (tanpa retry #16: ini
@@ -451,7 +573,7 @@ class PlayerRepository(
         // WIRING §4.1: beri tahu pemilik mesin bahwa pemutaran jalan
         // (dipanggil di luar lock; hanya di jalur sukses — play() yang
         // gagal tidak memanggil ini karena exception keluar sebelumnya).
-        onPlaybackStarted?.invoke()
+        notifyPlaybackStarted()
     }
 
     /**
@@ -470,20 +592,45 @@ class PlayerRepository(
         }
     }
 
+    /**
+     * B3: kegagalan `player.pause()` dicatat di jalur error bersama
+     * (pesan Indonesia khusus jeda) lalu dilempar seperti sebelumnya —
+     * pemanggil yang sudah menangkap (mis. `PlayerViewModel`) menampilkan
+     * error itu; pemanggil background (sleep timer, listener ExoPlayer,
+     * `SessionPlayer`) menangkap sendiri di tempatnya supaya satu
+     * kegagalan jeda tidak mematikan teardown berikutnya. `playing`
+     * sengaja TIDAK diubah bila pause gagal: audio kemungkinan masih
+     * jalan, jadi menandainya berhenti akan berbohong ke UI.
+     */
     fun pause() {
-        synchronized(lock) {
-            player.pause()
-            playing = false
+        try {
+            synchronized(lock) {
+                player.pause()
+                playing = false
+            }
+        } catch (e: Exception) {
+            _playbackError.value = "Gagal menjeda lagu. Coba lagi."
+            throw e
         }
     }
 
-    /** Stop penuh (perbaikan #15): hentikan player + batalkan sleep timer. */
+    /**
+     * Stop penuh (perbaikan #15): hentikan player + batalkan sleep timer.
+     * B3: sama seperti [pause] — kegagalan `player.stop()` dicatat di
+     * jalur error bersama ("Gagal menghentikan lagu…") lalu dilempar;
+     * `playing` dan timer tidak diubah bila stop gagal.
+     */
     fun stop() {
-        synchronized(lock) {
-            player.stop()
-            playing = false
-            sleepTimerHandle?.cancel()
-            sleepTimerHandle = null
+        try {
+            synchronized(lock) {
+                player.stop()
+                playing = false
+                sleepTimerHandle?.cancel()
+                sleepTimerHandle = null
+            }
+        } catch (e: Exception) {
+            _playbackError.value = "Gagal menghentikan lagu. Coba lagi."
+            throw e
         }
     }
 
@@ -523,9 +670,19 @@ class PlayerRepository(
     }
 
     private fun nextInternal(songId: String, prefetched: StreamInfo? = null) {
+        // B3: stop inline ini sengaja TIDAK memakai stop() — stop()
+        // membatalkan sleep timer, sedangkan ganti lagu tidak boleh
+        // membatalkannya. Kegagalan stop dicatat di jalur error bersama
+        // (sebelum B3 lemparan mentah ini tidak mengisi playbackError,
+        // jadi ViewModel hanya menampilkan pesan fallback) lalu dilempar.
         synchronized(lock) {
             if (playing) {
-                player.stop()
+                try {
+                    player.stop()
+                } catch (e: Exception) {
+                    _playbackError.value = errorMessageFor(e)
+                    throw e
+                }
                 playing = false
             }
         }
@@ -634,7 +791,14 @@ class PlayerRepository(
             target = computeStepLocked(forward)
             if (target != null && target.stop) {
                 // OFF + ujung antrean: berhenti, bukan diam di lagu terakhir.
-                player.stop()
+                // B3: kegagalan stop dicatat di jalur error bersama lalu
+                // dilempar (sebelum B3 lemparan mentah tanpa playbackError).
+                try {
+                    player.stop()
+                } catch (e: Exception) {
+                    _playbackError.value = errorMessageFor(e)
+                    throw e
+                }
                 playing = false
                 return null
             }
@@ -697,7 +861,17 @@ class PlayerRepository(
             if (minutes <= 0) return
             val delayMillis = minutes * 60_000L
             sleepTimerHandle = sleepTimerScheduler.schedule(delayMillis) {
-                pause()
+                // B3: bila pause() gagal (player melempar), onElapsed
+                // TETAP harus jalan — sebelum B3 lemparan ini membunuh
+                // aksi timer di thread scheduler dan callback onElapsed
+                // (mis. UI tidak pernah menghapus penanda timer) tidak
+                // pernah dipanggil. pause() sendiri sudah mencatat error
+                // ke playbackError, jadi kegagalan tetap tampil ke user.
+                try {
+                    pause()
+                } catch (_: Exception) {
+                    // Error sudah direkam playbackError oleh pause().
+                }
                 onElapsed()
             }
         }

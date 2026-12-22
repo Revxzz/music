@@ -215,19 +215,21 @@ fn cache_ttl_zero_is_always_stale() {
 
 #[test]
 fn cache_distinct_keys_that_sanitize_the_same_collide() {
-    // Pinned current behaviour (not necessarily ideal): "a/b" and "a_b"
-    // both sanitise to "a_b.json", so the second put overwrites the
-    // first. Documented here so a future sanitiser change is deliberate.
+    // RUST3 C2 (fixed wave/f2): "a/b" and "a_b" used to both sanitise
+    // to "a_b.json", so the second put overwrote the first and one
+    // request could be served another's cached data. The file name is
+    // now `<tag>-<fnv1a-64(key)>.json`, so the two keys keep separate
+    // entries — this test pins the FIXED behaviour.
     let cache_dir = edge_tmpdir("collision");
     let cache = FileCache::new(&cache_dir);
     cache.put("a/b", "first").unwrap();
     cache.put("a_b", "second").unwrap();
-    assert_eq!(cache.get("a/b", 3600).as_deref(), Some("second"));
+    assert_eq!(cache.get("a/b", 3600).as_deref(), Some("first"));
     assert_eq!(cache.get("a_b", 3600).as_deref(), Some("second"));
     assert_eq!(
         std::fs::read_dir(&cache_dir).unwrap().count(),
-        1,
-        "both keys share one file"
+        2,
+        "each key gets its own file"
     );
 }
 

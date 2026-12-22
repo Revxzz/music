@@ -16,6 +16,32 @@ android {
         versionCode = 1
         versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // C1 (wave/c1, 2026-12-22): resConfigs "en" + "in" — buang string
+        // library untuk 83 locale lain dari APK.
+        // Ukuran APK v4 (aapt2 dump resources, app-arm64-v8a-debug.apk):
+        // 85 config locale, 4.690 nilai string locale (~148,7 KB teks UTF-8
+        // mentah) — SEMUANYA string library (Media3/ExoPlayer, material3,
+        // appcompat, WorkManager: exo_*, media3_*, close_drawer,
+        // navigation_menu, error_message_*, call_notification_* ...).
+        // String milik aplikasi sendiri hanya app_name ("Music Today",
+        // netral bahasa) di values/ tanpa varian locale; SEMUA teks UI
+        // aplikasi hardcode Bahasa Indonesia di Kotlin (Beranda, Cari,
+        // Jeda, Putar, Unduh, ...), jadi tidak ada string aplikasi yang
+        // hilang. "en" = fallback default (tidak ada config en telanjang
+        // di v4; Inggris adalah config default tanpa qualifier) + varian
+        // en-rGB/en-rIN/en-rAU/en-rCA ikut kept; "in" = 57 string library
+        // Bahasa Indonesia dipertahankan untuk perangkat locale Indonesia.
+        // Perangkat locale lain jatuh ke default Inggris untuk string
+        // library (notifikasi Media3, error ExoPlayer) — tradeoff standar,
+        // UI aplikasi tetap Indonesia karena hardcode.
+        // Estimasi hemat: ~141 KB string mentah yang dibuang + overhead
+        // config di resources.arsc (arsc v4 337.208 B, STORED/tanpa
+        // kompresi) → hemat APK ≈ 140–150 KB (~1,3% APK arm64 v4 11,1 MB).
+        // ANGKA AKHIR HANYA TERBUKTI LEWAT CI: APK tidak bisa di-build
+        // lokal (Gradle rusak di VM — socket Java→Java loopback).
+        // Lihat docs/ledger-wave/c1.md untuk hitungan lengkap.
+        resConfigs("en", "in")
     }
 
     buildTypes {
@@ -30,6 +56,14 @@ android {
         debug {
             isMinifyEnabled = true
             isShrinkResources = true
+            // C1 (wave/c1, 2026-12-22): matikan pseudo-locale debug.
+            // APK v4 membawa config en-rXC (pseudo-locale AGP, 26 string
+            // library, ~8,2 KB teks mentah — blok locale tunggal terbesar
+            // kedua setelah yang berbahasa non-Latin). Pseudo-locale hanya
+            // untuk pengujian tampilan string panjang; tidak dipakai
+            // aplikasi (tidak ada locale-switcher, UI hardcode Indonesia).
+            // Debug-only; tidak mengubah perilaku rilis.
+            isPseudoLocalesEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -126,7 +160,18 @@ dependencies {
     // Hanya debugImplementation agar kelas Preview tidak ikut ke APK rilis.
     debugImplementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.activity:activity-compose:1.9.3")
+    // C4 (APK-SIZE-ANDROIDX-OTHER-B9 §4.4, diverifikasi ulang di APK v4):
+    // ProfileInstaller 1.3.1 (runtime dep activity 1.9.3, POM terverifikasi
+    // dari Google Maven) hanya memasang baseline profile; repo tidak punya
+    // baseline-prof.txt dan APK v4 tidak mengandung .prof apa pun, jadi
+    // ProfileInstallReceiver + ProfileInstallerInitializer di APK v4
+    // (23 kelas / 131 method / 10.634 B kode, ~4,5 KB deflate) tidak pernah
+    // berguna. Exclude aman; butuh CI hijau sebagai bukti (Gradle rusak
+    // di VM ini). Manifest hasil merge ikut kehilangan receiver karena
+    // manifest fragment-nya datang dari AAR profileinstaller sendiri.
+    implementation("androidx.activity:activity-compose:1.9.3") {
+        exclude(group = "androidx.profileinstaller")
+    }
     implementation("androidx.navigation:navigation-compose:2.8.4")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
@@ -177,6 +222,17 @@ dependencies {
     testImplementation("androidx.test:core:1.6.1")
     testImplementation("org.robolectric:robolectric:4.13")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
+    // G1 + G3 (tes UI Compose di Robolectric, 2026-12-22): G1 regression
+    // test jalur launch (MainActivity — createAndroidComposeRule +
+    // onNodeWithText); G3 SafeModeTest (layar Mode Aman + tombol retry
+    // — createEmptyComposeRule + ActivityScenario). ui-test-junit4
+    // dikelola BOM Compose di atas; ui-test-manifest
+    // (debugImplementation, sesuai pola resmi Compose) menyediakan
+    // activity host untuk createComposeRule. Keduanya test-only: tidak
+    // ada yang masuk APK, tidak ada perubahan perilaku produksi, tidak
+    // ada dependensi runtime baru.
     // room-testing dihapus di audit ini (DEPS-AUDIT.md §2): 0 pemakaian di test.
     // TestListenableWorkerBuilder untuk DownloadWorkerTest (perbaikan I8,
     // putaran revisi 1) — versi sama dengan work-runtime-ktx di atas.

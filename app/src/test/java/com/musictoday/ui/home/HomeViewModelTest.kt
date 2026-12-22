@@ -101,6 +101,7 @@ class HomeViewModelTest {
         var chartsResult: HomeResponse = HomeResponse(true, emptyList()),
         var chartsError: Throwable? = null,
         var fallbackActive: Boolean = false,
+        var fallbackError: Throwable? = null,
     ) : MusicRepository by NoopRepository {
         var homeCalls = 0
         var exploreCalls = 0
@@ -124,7 +125,10 @@ class HomeViewModelTest {
             return chartsResult
         }
 
-        override fun isFallbackActive(): Boolean = fallbackActive
+        override fun isFallbackActive(): Boolean {
+            fallbackError?.let { throw it }
+            return fallbackActive
+        }
     }
 
     /** Implementasi kosong untuk method MusicRepository di luar home(). */
@@ -227,6 +231,26 @@ class HomeViewModelTest {
         val state = viewModel.uiState.value
         assertTrue(state is HomeUiState.Error)
         // Pesan error harus Bahasa Indonesia dan menjelaskan aksi user.
+        assertTrue((state as HomeUiState.Error).message.contains("Gagal memuat"))
+    }
+
+    @Test
+    fun `repository melempar Error JNA menjadi Error bukan crash`() = runTest {
+        // A2 (audit launch 2026-12-22): panggilan UniFFI bisa melempar
+        // Error — UnsatisfiedLinkError dari binding native yang baru
+        // dimuat saat pertama dipanggil — bukan hanya Exception. Sebelum
+        // perbaikan ini Error itu lolos dari viewModelScope.launch →
+        // crash saat Beranda pertama dimuat; sekarang jadi state Error
+        // + tombol coba lagi, seperti kegagalan jaringan.
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        val fake = FakeMusicRepository(
+            homeError = UnsatisfiedLinkError("dlopen gagal: libmusictoday_core.so"),
+        )
+        val viewModel = HomeViewModel(fake)
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertTrue(state is HomeUiState.Error)
         assertTrue((state as HomeUiState.Error).message.contains("Gagal memuat"))
     }
 
@@ -572,6 +596,120 @@ class HomeViewModelTest {
         val viewModel = HomeViewModel(fake)
         advanceUntilIdle()
 
+        assertTrue(viewModel.uiState.value is HomeUiState.Error)
+    }
+
+    // --- B1 (gelombang hardening 2026-12-22): kegagalan native JNA/UniFFI
+    // adalah java.lang.Error, bukan Exception. Keempat tes di bawah adalah
+    // bukti wiring L4: bila ViewModel tidak menangkap Error itu, exception
+    // lolos dari viewModelScope.launch → uncaught → runTest GAGAL, bukan
+    // sekadar assert gagal. ---
+
+    @Test
+    fun `home melempar UnsatisfiedLinkError menjadi Error bukan crash`() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        val fake = FakeMusicRepository(
+            homeError = UnsatisfiedLinkError("libmusictoday_core.so tidak ditemukan"),
+        )
+        val viewModel = HomeViewModel(fake)
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertTrue(state is HomeUiState.Error)
+        assertTrue((state as HomeUiState.Error).message.contains("Gagal memuat"))
+    }
+
+    @Test
+    fun `retry setelah home melempar LinkageError berhasil memuat`() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        val fake = FakeMusicRepository(
+            homeError = UnsatisfiedLinkError("libmusictoday_core.so tidak ditemukan"),
+        )
+        val viewModel = HomeViewModel(fake)
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value is HomeUiState.Error)
+
+        fake.homeError = null
+        fake.homeResult = sampleHome()
+        viewModel.retry()
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertTrue(state is HomeUiState.Success)
+        assertEquals(3, (state as HomeUiState.Success).sections.size)
+        assertEquals(2, fake.homeCalls)
+    }
+
+    @Test
+    fun `explore melempar NoClassDefFoundError tetap Success, grup Jelajahi kosong`() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        // Kelas nyata dari kegagalan R8 run #21 (coil3.PlatformContext).
+        val fake = FakeMusicRepository(
+            homeResult = sampleHome(),
+            exploreError = NoClassDefFoundError("coil3/PlatformContext"),
+            chartsResult = sampleCharts(),
+        )
+        val viewModel = HomeViewModel(fake)
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertTrue(state is HomeUiState.Success)
+        state as HomeUiState.Success
+        assertEquals(3, state.sections.size)
+        assertTrue(state.exploreSections.isEmpty())
+        assertEquals(1, state.chartSections.size)
+    }
+
+    @Test
+    fun `charts melempar UnsatisfiedLinkError tetap Success, grup Tangga Lagu kosong`() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        val fake = FakeMusicRepository(
+            homeResult = sampleHome(),
+            exploreResult = sampleExplore(),
+            chartsError = UnsatisfiedLinkError("libmusictoday_core.so tidak ditemukan"),
+        )
+        val viewModel = HomeViewModel(fake)
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertTrue(state is HomeUiState.Success)
+        state as HomeUiState.Success
+        assertEquals(1, state.exploreSections.size)
+        assertTrue(state.chartSections.isEmpty())
+    }
+
+    @Test
+    fun `isFallbackActive melempar UnsatisfiedLinkError tidak merusak Success`() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        val fake = FakeMusicRepository(
+            homeResult = sampleHome(),
+            fallbackError = UnsatisfiedLinkError("fallbackActive() gagal"),
+        )
+        val viewModel = HomeViewModel(fake)
+        advanceUntilIdle()
+
+        // Load sukses tetap sukses; flag gagal dibaca bukan error UI.
+        assertTrue(viewModel.uiState.value is HomeUiState.Success)
+        assertEquals(false, viewModel.isFallbackActive.value)
+
+        // refreshFallbackFlag() yang dipanggil layar saat masuk komposisi
+        // juga tidak boleh melempar.
+        viewModel.refreshFallbackFlag()
+        assertTrue(viewModel.uiState.value is HomeUiState.Success)
+    }
+
+    @Test
+    fun `home error dan isFallbackActive melempar Error tetap Error bukan crash`() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        val fake = FakeMusicRepository(
+            homeError = RuntimeException("timeout"),
+            fallbackError = UnsatisfiedLinkError("fallbackActive() gagal"),
+        )
+        val viewModel = HomeViewModel(fake)
+        advanceUntilIdle()
+
+        // Jalur catch load() memanggil refreshFallbackFlag() lagi; lemparan
+        // Error dari sana tidak boleh lolos dari launch → crash.
         assertTrue(viewModel.uiState.value is HomeUiState.Error)
     }
 }

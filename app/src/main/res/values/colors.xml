@@ -5,7 +5,9 @@
      36.864 px = #0D9488, teal-600), supaya splash menyambung mulus
      dengan ikon launcher. Bila logo baru worker F2 / adaptive icon
      worker F1 mendarat dengan palet berbeda, ubah nilai di sini —
-     semua referensi splash memakai nama ini, bukan nilai mentah. -->
+     semua referensi splash memakai nama ini, bukan nilai mentah.
+     Tile logo final F2 (`logo_musictoday.png`, H2) memakai teal yang
+     sama, jadi menyatu dengan latar splash — tidak ada warna baru. -->
 <resources>
     <color name="splash_background">#0D9488</color>
     <color name="splash_icon">#FFFFFF</color>

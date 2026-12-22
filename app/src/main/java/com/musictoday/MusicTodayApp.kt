@@ -4,6 +4,10 @@ import android.app.Application
 import android.content.Context
 import android.util.Log
 import androidx.work.Configuration
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import com.musictoday.crash.CrashLog
 import com.musictoday.data.AlbumDetail
 import com.musictoday.data.ArtistDetail
 import com.musictoday.data.LyricsLine
@@ -57,45 +61,135 @@ import uniffi.musictoday_core.SongStream
  *   `api/download/v3` lewat jembatan UniFFI, memakai `proxyUrl` yang
  *   bisa di-resume.
  */
-class MusicTodayApp : Application(), Configuration.Provider {
+class MusicTodayApp : Application(), Configuration.Provider, SingletonImageLoader.Factory {
 
     /**
-     * SATU instance MusicToday bersama (F1/F4): dibuat sekali di
-     * [onCreate] dengan `newWithCache(cacheDir)`. Semua konsumen
-     * (repository, audio source, download provider) memakai ini.
+     * SAFE MODE (A11, 2026-12-22): core + konsumennya TIDAK LAGI
+     * dibangun di [onCreate] — semuanya dibangun MALAS saat pertama
+     * dipakai ([consumers]), dan [buildCore] membangun (ulang)nya dari
+     * langkah CORE MainActivity di thread latar. Alasan: membangun core
+     * (JNA memuat `.so` + `YtapiClient::new()` + `FileCache::new()`)
+     * adalah pekerjaan berat yang dulu BLOCKING di main thread sebelum
+     * frame pertama; sekarang frame pertama (shell + "Memuat…") bisa
+     * tergambar dulu, baru langkah CORE berjalan di Dispatchers.Default.
      *
-     * Nullable sejak perbaikan crash-on-launch APK v3 (2026-12-22):
-     * konstruksi core bisa gagal total di perangkat (mis.
-     * [UnsatisfiedLinkError]/[ExceptionInInitializerError]/
-     * [NoClassDefFoundError] saat JNA memuat `.so` — semuanya
-     * `java.lang.Error`, jadi lolos dari `catch (e: Exception)` lama
-     * dan membunuh launch di [onCreate]). Bila core gagal dibuat,
-     * [sharedCore] tetap `null` dan [isCoreAvailable] `false`; aplikasi
-     * TIDAK crash — [musicRepository]/[audioSource]/
-     * [downloadUrlProvider] diisi implementasi terdegradasi yang gagal
-     * secara graceful (lihat [UnavailableMusicRepository] dkk.), dan
-     * semua ViewModel/Worker yang memakai mereka sudah menangkap
-     * `Exception` lalu menampilkan state Error + tombol coba lagi.
-     * Jalur normal (core berhasil) tidak berubah sedikit pun.
+     * Semua properti di bawah ini adalah getter ke [consumers] yang
+     * sama — jadi siapa pun yang membacanya (MainActivity, NavGraph,
+     * `PlaybackService.getEngine`, `workManagerConfiguration`) memakai
+     * SATU instance core yang sama seperti sebelumnya (invarian F1/F4
+     * tidak berubah), hanya waktunya yang bergeser dari `onCreate` ke
+     * pemakaian pertama. Bila core gagal dibuat, konsumen diisi
+     * implementasi terdegradasi yang gagal secara graceful (lihat
+     * [UnavailableMusicRepository] dkk.) — sama seperti sebelumnya.
+     * Getter-getter ini thread-safe (`synchronized` di [consumers]);
+     * pemanggilan pertama dari thread mana pun hanya membangun satu
+     * instance.
      */
-    var sharedCore: MusicToday? = null
-        private set
+    val sharedCore: MusicToday?
+        get() = consumers().core
 
     /**
-     * True bila core native berhasil dibuat di [onCreate]. False =
-     * mode terdegradasi: UI tetap tampil, semua pemanggilan data/audio/
-     * unduhan gagal dengan pesan yang terlihat pengguna, bukan crash.
+     * True bila core native berhasil dibuat. False = mode terdegradasi:
+     * UI tetap tampil, semua pemanggilan data/audio/unduhan gagal
+     * dengan pesan yang terlihat pengguna, bukan crash.
      */
-    var isCoreAvailable: Boolean = false
-        private set
+    val isCoreAvailable: Boolean
+        get() = sharedCore != null
 
     /** Repository data di atas [sharedCore] — dipakai MainActivity/NavGraph. */
-    lateinit var musicRepository: MusicRepository
-        private set
+    val musicRepository: MusicRepository
+        get() = consumers().repository
 
     /** AudioSource pemutar di atas [sharedCore] — dipakai mesin playback tunggal. */
-    lateinit var audioSource: AudioSource
-        private set
+    val audioSource: AudioSource
+        get() = consumers().audioSource
+
+    /**
+     * SATU instance [MusicToday] bersama (F1/F4) + konsumennya, dibangun
+     * malas sekali lalu di-cache. Dipakai semua getter di atas.
+     */
+    private data class CoreConsumers(
+        val core: MusicToday?,
+        val repository: MusicRepository,
+        val audioSource: AudioSource,
+    )
+
+    private val coreLock = Any()
+    private var consumersState: CoreConsumers? = null
+
+    private fun consumers(): CoreConsumers = synchronized(coreLock) {
+        consumersState ?: buildConsumers().also { consumersState = it }
+    }
+
+    private fun buildConsumers(): CoreConsumers {
+        val core: MusicToday? = try {
+            coreFactory?.invoke(this) ?: createSharedCore()
+        } catch (e: Throwable) {
+            Log.e(
+                "MusicTodayApp",
+                "Core MusicToday gagal dibuat — jalan mode terdegradasi (tanpa musik)",
+                e,
+            )
+            null
+        }
+        // E4: stempel tepat setelah core selesai dibangun — selisih
+        // dengan app_onCreate_start ≈ waktu createSharedCore().
+        // (Diterapkan di buildConsumers, bukan onCreate: di arsitektur
+        // A11 core dibangun malas, bukan di onCreate.)
+        ColdStartTrace.mark("core_built ok=${core != null}")
+        if (core == null) {
+            return CoreConsumers(null, UnavailableMusicRepository, UnavailableAudioSource)
+        }
+        // A1 (maksud diterapkan ulang di atas A11): tiap langkah wiring
+        // dibungkus try/catch Throwable sendiri. Konstruktor
+        // RustMusicRepository/RustAudioSource hari ini trivial (hanya
+        // simpan field), tapi evaluasi class-init rantai bisa melempar
+        // NoClassDefFoundError/VerifyError yang membunuh launch. Hanya
+        // konsumen yang gagal yang terdegradasi; jalur sukses tidak
+        // berubah sedikit pun.
+        val repository = try {
+            RustMusicRepository(core)
+        } catch (e: Throwable) {
+            Log.e(
+                "MusicTodayApp",
+                "RustMusicRepository gagal dibuat — pakai repository terdegradasi",
+                e,
+            )
+            UnavailableMusicRepository
+        }
+        val audioSource = try {
+            RustAudioSource(core)
+        } catch (e: Throwable) {
+            Log.e(
+                "MusicTodayApp",
+                "RustAudioSource gagal dibuat — pakai audio source terdegradasi",
+                e,
+            )
+            UnavailableAudioSource
+        }
+        return CoreConsumers(core, repository, audioSource)
+    }
+
+    /**
+     * SAFE MODE (A11): bangun (ulang) core + konsumennya, dipakai
+     * langkah CORE di MainActivity dan tombol "Coba Lagi"-nya.
+     * Mengembalikan true bila core tersedia sesudahnya.
+     *
+     * - Bila core sudah tersedia: no-op, kembalikan true — retry tidak
+     *   bisa merusak core yang sudah jalan.
+     * - Bila core gagal sebelumnya: cache kegagalan dibuang dan core
+     *   dicoba dibangun lagi (mis. gagal karena direktori cache sempat
+     *   tidak bisa dipakai). Gagal muat `.so` (JNA) kemungkinan besar
+     *   gagal lagi — retry tetap disediakan karena tidak ada salahnya
+     *   mencoba, dan pengguna melihat hasil jujur, bukan layar mati.
+     * - D2 lazy-init [downloadUrlProvider] tidak berubah: ia tetap
+     *   dibangun malas dari [sharedCore] saat pertama dibaca.
+     */
+    fun buildCore(): Boolean = synchronized(coreLock) {
+        if (consumersState?.core != null) return true
+        consumersState = null
+        return consumers().core != null
+    }
 
     /**
      * Provider unduhan nyata (I6) di atas [sharedCore]; bisa diganti di tes.
@@ -111,11 +205,12 @@ class MusicTodayApp : Application(), Configuration.Provider {
      * WorkManager init.
      *
      * Kenapa aman bila dipakai "sebelum init":
-     * - Getter membangunnya dari [sharedCore] yang SUDAH final di
-     *   [onCreate] (atau varian terdegradasi bila core gagal) — tidak
-     *   ada jalur baca sebelum `onCreate` selesai, karena
-     *   `workManagerConfiguration` hanya dipanggil WorkManager setelah
-     *   `onCreate` (auto-init dimatikan di manifest).
+     * - Getter membangunnya dari [sharedCore] yang dibangun malas
+     *   saat pertama dipakai ([consumers]) — atau varian terdegradasi
+     *   bila core gagal. Tidak ada jalur baca sebelum `onCreate`
+     *   selesai, karena `workManagerConfiguration` hanya dipanggil
+     *   WorkManager setelah `onCreate` (auto-init dimatikan di
+     *   manifest).
      * - Bila core gagal (mode terdegradasi), getter membangun
      *   [UnavailableDownloadUrlProvider] — sama seperti sebelumnya,
      *   `getDownloadUrl` melempar `IllegalStateException` yang
@@ -144,81 +239,81 @@ class MusicTodayApp : Application(), Configuration.Provider {
     private var downloadUrlProviderBacking: DownloadUrlProvider? = null
 
     /**
-     * Bangun [downloadUrlProvider] dari [sharedCore] yang sudah dibuat
-     * di [onCreate] (atau varian terdegradasi bila core gagal).
-     * Dipanggil sekali, saat [downloadUrlProvider] pertama dibaca.
+     * Bangun [downloadUrlProvider] dari [sharedCore] — getter itu
+     * membangun core secara malas bila belum dibangun (lihat
+     * [consumers]). Dipanggil sekali, saat [downloadUrlProvider]
+     * pertama dibaca.
      */
     private fun buildDownloadUrlProvider(): DownloadUrlProvider {
-        val core = sharedCore
-        return if (core != null) RustDownloadUrlProvider(core) else UnavailableDownloadUrlProvider
+        // E2 (maksud diterapkan ulang di atas A11): pembangunan provider
+        // bisa melempar Error (class-load) — tangkap Throwable dan pakai
+        // varian terdegradasi; hasil build di-cache oleh getter.
+        return try {
+            val core = sharedCore
+            if (core != null) RustDownloadUrlProvider(core) else UnavailableDownloadUrlProvider
+        } catch (e: Throwable) {
+            Log.e(
+                "MusicTodayApp",
+                "RustDownloadUrlProvider gagal dibuat — pakai provider terdegradasi",
+                e,
+            )
+            UnavailableDownloadUrlProvider
+        }
     }
 
     override fun onCreate() {
         super.onCreate()
-        // Cold start (COLDSTART-RAM.md §2.1): `createSharedCore()` adalah
-        // satu-satunya pekerjaan berat di sini dan ia BLOCKING di main
-        // thread — JNA memuat `.so` (double-load `loadIndirect`) +
-        // `YtapiClient::new()` + `FileCache::new()`. Ia sengaja TETAP
-        // sinkron: `musicRepository`/`audioSource` dibaca sinkron oleh
-        // MainActivity/NavGraph di komposisi pertama, dan `lateinit` yang
-        // belum terisi akan crash bila core diisi dari thread latar
-        // (plus `PlaybackService.getEngine` punya fallback yang akan
-        // membuat instance MusicToday KEDUA bila `audioSource` belum
-        // siap — melanggar invarian satu-core F1/F4). Memindahkan init
-        // core ke background butuh kontrak "core belum siap" di
-        // NavGraph/ViewModel — di luar cakupan worker ini; lihat
-        // COLDSTART-RAM.md §3 (kerja blocking tersisa).
-        // Perbaikan crash-on-launch APK v3 (2026-12-22): konstruksi core
-        // bisa melempar java.lang.Error (UnsatisfiedLinkError /
-        // ExceptionInInitializerError / NoClassDefFoundError dari pemuatan
-        // JNA/.so) yang lolos dari catch (e: Exception) lama dan membunuh
-        // launch di main thread. Tangkap Throwable di sini — dan di dalam
-        // createSharedCore() untuk tiap percobaan — supaya kegagalan total
-        // core berakhir di mode terdegradasi, bukan crash. SIGSEGV native
-        // (penyebab paling mungkin v3: JNA 5.16.0 di Android 15 16 KB,
-        // issue #1647) TIDAK bisa ditangkap dari Java — itulah yang
-        // diperbaiki bump JNA 5.17.0 di build.gradle.kts; penangkap ini
-        // menutup semua kegagalan level-Java yang tersisa.
-        // CancellationException tidak relevan di sini (bukan coroutine).
-        val core: MusicToday? = try {
-            coreFactory?.invoke(this) ?: createSharedCore()
+        // A12 (2026-12-22): pasang penangkap crash PALING AWAL, sebelum
+        // konstruksi core native — supaya crash saat start ikut tercatat
+        // ke filesDir/crash-logs/last-crash.txt. Handler hanya MENULIS
+        // log lalu meneruskan ke handler runtime, jadi perilaku crash
+        // tidak berubah (proses tetap mati seperti biasa).
+        CrashLog.install(this)
+
+        // SAFE MODE (A11, 2026-12-22): onCreate TIDAK LAGI membangun
+        // core. `createSharedCore()` adalah satu-satunya pekerjaan berat
+        // di sini dan ia BLOCKING di main thread — JNA memuat `.so`
+        // (double-load `loadIndirect`) + `YtapiClient::new()` +
+        // `FileCache::new()` — dan dulu ia menahan frame pertama.
+        // Core sekarang dibangun malas ([consumers]/[buildCore]):
+        // langkah CORE MainActivity memanggil [buildCore] di
+        // Dispatchers.Default SETELAH frame pertama tergambar, dan
+        // pembaca lain (MainActivity/NavGraph, `PlaybackService
+        // .getEngine`, `workManagerConfiguration`) memicu pembangunan
+        // yang sama saat pertama memakai — semuanya memakai SATU
+        // instance yang sama (invarian F1/F4). Alasan lama yang menahan
+        // core tetap sinkron di onCreate — `lateinit` yang belum terisi
+        // akan crash bila dibaca — sudah tidak berlaku: properti
+        // konsumen kini getter malas, bukan `lateinit`, jadi pembacaan
+        // sebelum core siap justru MEMBANGUN core, bukan crash.
+        // Perbaikan crash-on-launch APK v3 tetap berlaku, pindah ke
+        // [buildConsumers]: konstruksi core bisa melempar
+        // java.lang.Error (UnsatisfiedLinkError /
+        // ExceptionInInitializerError / NoClassDefFoundError dari
+        // pemuatan JNA/.so) — ditangkap sebagai Throwable di sana dan
+        // berakhir di mode terdegradasi, bukan crash. SIGSEGV native
+        // TIDAK bisa ditangkap dari Java — itu yang diperbaiki bump
+        // JNA 5.17.0 di build.gradle.kts. CancellationException tidak
+        // relevan di sini (bukan coroutine).
+        // Satu-satunya yang dilakukan onCreate: memasang factory
+        // (lambda malas — badannya baru jalan saat service memakai
+        // audio source, jauh setelah start).
+        // A1 (maksud diterapkan ulang di atas A11): pemasangan factory
+        // bukan fatal bila gagal — getEngine() memakai app.audioSource
+        // bila factory null — jadi log saja dan lanjut; jangan bunuh
+        // launch.
+        try {
+            PlaybackService.audioSourceFactory = { audioSource }
         } catch (e: Throwable) {
             Log.e(
                 "MusicTodayApp",
-                "Core MusicToday gagal dibuat — jalan mode terdegradasi (tanpa musik)",
+                "PlaybackService.audioSourceFactory gagal dipasang — factory tetap null",
                 e,
             )
-            null
         }
-        sharedCore = core
-        isCoreAvailable = core != null
-        if (core != null) {
-            musicRepository = RustMusicRepository(core)
-            audioSource = RustAudioSource(core)
-            // D2 lazy-init (2026-12-22): downloadUrlProvider TIDAK
-            // dibangun di sini — lihat getter-nya: ia baru dibangun
-            // saat pertama dibaca (oleh workManagerConfiguration, dari
-            // DownloadWorker.enqueue). musicRepository/audioSource
-            // TETAP eager: keduanya dibaca sinkron MainActivity di
-            // komposisi pertama, jadi menundanya hanya memindahkan
-            // blokir yang sama + berisiko lateinit crash / instance
-            // MusicToday kedua dari fallback getEngine (F1/F4).
-        } else {
-            // Mode terdegradasi: kedua konsumen tetap terisi (lateinit
-            // terpenuhi) dengan implementasi yang melempar
-            // IllegalStateException — sebuah Exception biasa, jadi semua
-            // pemanggil yang sudah ada (Home/Search/Detail/Player/
-            // Lyrics/Library ViewModel, PlaybackService.SessionCallback,
-            // DownloadWorker.doWork) menangkapnya dan menampilkan state
-            // Error / Result.failure, bukan crash. Tidak ada stub yang
-            // mengembalikan data palsu: layar menampilkan error yang
-            // jujur + tombol coba lagi. downloadUrlProvider terdegradasi
-            // ([UnavailableDownloadUrlProvider]) dibangun malas oleh
-            // getter-nya dari sharedCore == null.
-            musicRepository = UnavailableMusicRepository
-            audioSource = UnavailableAudioSource
-        }
-        PlaybackService.audioSourceFactory = { audioSource }
+        // E4: stempel akhir onCreate — selisih dengan
+        // app_onCreate_start ≈ total waktu Application.onCreate.
+        ColdStartTrace.mark("app_onCreate_end")
     }
 
     /**
@@ -228,7 +323,7 @@ class MusicTodayApp : Application(), Configuration.Provider {
      * Perbaikan crash-on-launch APK v3 (2026-12-22): kembalikan
      * `MusicToday?` — bila `MusicToday()` pun gagal (mis. JNA gagal
      * memuat `.so`: UnsatisfiedLinkError dkk. adalah Error, bukan
-     * Exception), kembalikan `null` supaya [onCreate] masuk mode
+     * Exception), kembalikan `null` supaya [buildConsumers] masuk mode
      * terdegradasi; JANGAN biarkan Error lolos dan membunuh launch.
      * Fallback kini berada DI DALAM try-nya sendiri: dulu ia berada di
      * luar try sehingga mengulang kegagalan yang sama tanpa perlindungan.
@@ -259,11 +354,12 @@ class MusicTodayApp : Application(), Configuration.Provider {
      * FR3-04: getter ini membaca [downloadUrlProvider] — sejak D2
      * lazy-init (2026-12-22) provider itu dibangun malas saat pertama
      * dibaca, jadi pembacaan di sini JUGA membangunnya (dari
-     * [sharedCore] yang sudah final di [onCreate]). Aman karena
-     * auto-init WorkManager dimatikan di manifest
-     * (androidx.startup.InitializationProvider di-remove): WorkManager
-     * baru diinisialisasi saat getInstance() pertama dipanggil, setelah
-     * onCreate(). Jangan aktifkan lagi auto-init tanpa mengubah getter ini.
+     * [sharedCore] yang dibangun malas saat pertama dipakai — lihat
+     * [consumers]). Aman karena auto-init WorkManager dimatikan di
+     * manifest (androidx.startup.InitializationProvider di-remove):
+     * WorkManager baru diinisialisasi saat getInstance() pertama
+     * dipanggil, setelah onCreate(). Jangan aktifkan lagi auto-init
+     * tanpa mengubah getter ini.
      */
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()
@@ -271,6 +367,51 @@ class MusicTodayApp : Application(), Configuration.Provider {
                 DownloadWorker.Factory(MusicDatabase.getInstance(this), downloadUrlProvider)
             )
             .build()
+
+    /**
+     * A9 (Coil di jalur launch, 2026-12-22): ImageLoader eksplisit.
+     *
+     * Latar: semua gambar (cover Home/Search/detail/player) dimuat Coil 3
+     * lewat singleton default, yang menemukan network fetcher OkHttp
+     * LEWAT ServiceLoader (`META-INF/services/coil3.util
+     * .FetcherServiceLoaderTarget` → `OkHttpNetworkFetcherServiceLoaderTarget`).
+     * Jalur itu rapuh di bawah R8: bila file services / class target
+     * terbuang suatu hari, gambar remote mati DIAM-DIAM (error painter)
+     * tanpa crash dan tanpa log — persis gejala "tidak ada gambar" APK v3.
+     * Di APK v4 jalur ServiceLoader TERVERIFIKASI utuh (file services ada
+     * dan isinya menunjuk target OkHttp, class-nya ada di classes.dex),
+     * tapi ketergantungan pada discovery runtime tetap ada.
+     *
+     * Perbaikan: daftarkan [OkHttpNetworkFetcherFactory] secara eksplisit
+     * di sini — factory yang SAMA PERSIS dengan yang dikembalikan
+     * ServiceLoader (fungsi top-level yang sama), jadi perilaku normal
+     * tidak berubah sedikit pun; yang berubah hanya: bila ServiceLoader
+     * gagal suatu hari, fetcher tetap ada. RealImageLoader menggabungkan
+     * komponen eksplisit + ServiceLoader (keduanya tetap aktif), jadi
+     * tidak ada komponen lain yang hilang.
+     *
+     * TIDAK PERNAH throw: `SingletonImageLoader.get()` memanggil factory
+     * ini saat komposisi AsyncImage pertama (main thread) dan TIDAK
+     * menangkap exception — throw di sini = crash saat launch. Karena itu
+     * seluruh pembangunan dibungkus `catch (Throwable)` (termasuk Error
+     * seperti NoClassDefFoundError bila R8 membuang factory) dan jatuh ke
+     * loader default Coil — perilaku hari ini bila factory eksplisit
+     * tidak ada. Gambar boleh gagal; launch tidak boleh.
+     */
+    override fun newImageLoader(context: Context): ImageLoader {
+        return try {
+            ImageLoader.Builder(context)
+                .components { add(OkHttpNetworkFetcherFactory()) }
+                .build()
+        } catch (e: Throwable) {
+            Log.w(
+                "MusicTodayApp",
+                "ImageLoader eksplisit gagal — pakai loader default Coil",
+                e,
+            )
+            ImageLoader.Builder(context).build()
+        }
+    }
 
     companion object {
         /**
@@ -288,9 +429,11 @@ class MusicTodayApp : Application(), Configuration.Provider {
 /**
  * Pesan kegagalan bersama untuk mode terdegradasi (core native gagal
  * dibuat saat start). Bahasa Indonesia, karena ini bisa sampai ke
- * pengguna lewat pesan error ViewModel.
+ * pengguna lewat pesan error ViewModel. `internal` (bukan `private`)
+ * sejak SAFE MODE (A11): langkah CORE MainActivity melempar pesan yang
+ * sama supaya layar error-nya konsisten dengan pesan ViewModel.
  */
-private const val CORE_UNAVAILABLE_MESSAGE =
+internal const val CORE_UNAVAILABLE_MESSAGE =
     "Mesin musik tidak tersedia di perangkat ini. Coba tutup lalu buka lagi aplikasi."
 
 /**

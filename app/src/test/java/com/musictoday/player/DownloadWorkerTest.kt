@@ -113,6 +113,8 @@ class DownloadWorkerTest {
         provider: DownloadUrlProvider = object : DownloadUrlProvider {
             override fun getDownloadUrl(songId: String): String = FAKE_URL
         },
+        runAttemptCount: Int = 0,
+        onDownloaded: (suspend (songId: String, filePath: String) -> Unit)? = null,
     ): DownloadWorker {
         val data = Data.Builder()
             .putString(DownloadWorker.KEY_SONG_ID, SONG_ID)
@@ -121,8 +123,9 @@ class DownloadWorkerTest {
             .build()
         return TestListenableWorkerBuilder<DownloadWorker>(context)
             .setInputData(data)
+            .setRunAttemptCount(runAttemptCount)
             .setWorkerFactory(
-                DownloadWorker.Factory(db, provider, client)
+                DownloadWorker.Factory(db, provider, client, onDownloaded)
             )
             .build()
     }
@@ -274,6 +277,112 @@ class DownloadWorkerTest {
         assertTrue(file.exists())
         assertEquals(partialBytes.toList(), file.readBytes().toList())
         assertEquals(DownloadStatus.DOWNLOADING, db.downloadDao().getBySongId(SONG_ID)?.status)
+    }
+
+    // ---- B7: hardening jalur error unduhan ----
+
+    @Test
+    fun doWork_http503_retryDanParsialTetapAda() = runBlocking {
+        // B7: HTTP 503 (sementara) — retry TERBATAS seperti IOException,
+        // parsial dipertahankan untuk resume, baris tetap DOWNLOADING.
+        val file = targetFile().apply {
+            parentFile?.mkdirs()
+            writeBytes(partialBytes)
+        }
+        val client = fakeClient { chain -> response(chain, 503, ByteArray(0)) }
+        val result = buildWorker(client).doWork()
+
+        assertTrue(result is ListenableWorker.Result.Retry)
+        assertTrue(file.exists())
+        assertEquals(partialBytes.toList(), file.readBytes().toList())
+        assertEquals(DownloadStatus.DOWNLOADING, db.downloadDao().getBySongId(SONG_ID)?.status)
+    }
+
+    @Test
+    fun doWork_http503_setelahBatasRetry_mencatatFailed() = runBlocking {
+        // B7: retry TIDAK tanpa henti — percobaan ke-4 (runAttemptCount 3)
+        // pada 503 yang sama berakhir FAILED dan parsial dihapus.
+        val file = targetFile().apply {
+            parentFile?.mkdirs()
+            writeBytes(partialBytes)
+        }
+        val client = fakeClient { chain -> response(chain, 503, ByteArray(0)) }
+        val result = buildWorker(client, runAttemptCount = 3).doWork()
+
+        assertTrue(result is ListenableWorker.Result.Failure)
+        assertFalse(file.exists())
+        assertEquals(DownloadStatus.FAILED, db.downloadDao().getBySongId(SONG_ID)?.status)
+    }
+
+    @Test
+    fun doWork_http429_retryBukanFailedLangsung() = runBlocking {
+        // B7: 429 (rate limit) juga sementara — Retry, bukan FAILED.
+        val client = fakeClient { chain -> response(chain, 429, ByteArray(0)) }
+        val result = buildWorker(client).doWork()
+
+        assertTrue(result is ListenableWorker.Result.Retry)
+        assertEquals(DownloadStatus.DOWNLOADING, db.downloadDao().getBySongId(SONG_ID)?.status)
+    }
+
+    @Test
+    fun doWork_storagePenuh_gagalLangsungTanpaRetry() = runBlocking {
+        // B7: ENOSPC saat menulis — FAILED langsung (bukan 3x retry sia-sia),
+        // parsial dihapus (membebaskan ruang), baris FAILED.
+        val file = targetFile().apply {
+            parentFile?.mkdirs()
+            writeBytes(partialBytes)
+        }
+        val client = OkHttpClient.Builder()
+            .addInterceptor { throw IOException("write failed: ENOSPC (No space left on device)") }
+            .build()
+        val result = buildWorker(client).doWork()
+
+        assertTrue(result is ListenableWorker.Result.Failure)
+        assertFalse(file.exists())
+        assertEquals(DownloadStatus.FAILED, db.downloadDao().getBySongId(SONG_ID)?.status)
+    }
+
+    @Test
+    fun doWork_providerMelemparError_mencatatFailedBukanCrash() = runBlocking {
+        // B7: provider melempar Error (mis. UnsatisfiedLinkError bila .so
+        // gagal dimuat) — sebelumnya lolos dari catch Exception dan membunuh
+        // worker tanpa status; kini FAILED + parsial dibersihkan.
+        val file = targetFile().apply {
+            parentFile?.mkdirs()
+            writeBytes(partialBytes)
+        }
+        val errorProvider = object : DownloadUrlProvider {
+            override fun getDownloadUrl(songId: String): String =
+                throw UnsatisfiedLinkError("libmusictoday_core.so gagal dimuat")
+        }
+        val client = fakeClient { chain -> response(chain, 200, fullBytes) }
+        val result = buildWorker(client, errorProvider).doWork()
+
+        assertTrue(result is ListenableWorker.Result.Failure)
+        assertFalse(file.exists())
+        assertEquals(DownloadStatus.FAILED, db.downloadDao().getBySongId(SONG_ID)?.status)
+    }
+
+    @Test
+    fun doWork_pencatatanSelesaiGagal_fileLengkapTetapAda() = runBlocking {
+        // B7: byte sudah lengkap tapi markDownloaded gagal (DB rusak) —
+        // file lengkap TIDAK dihapus (fail() lama akan menghapusnya),
+        // baris FAILED tapi filePath + ukuran dipertahankan supaya
+        // percobaan berikut bisa resume dari file lengkap itu.
+        val client = fakeClient { chain -> response(chain, 200, fullBytes) }
+        val result = buildWorker(
+            client,
+            onDownloaded = { _, _ -> throw IllegalStateException("DB rusak") },
+        ).doWork()
+
+        assertTrue(result is ListenableWorker.Result.Failure)
+        val file = targetFile()
+        assertTrue(file.exists())
+        assertEquals(fullBytes.toList(), file.readBytes().toList())
+        val row = db.downloadDao().getBySongId(SONG_ID)
+        assertEquals(DownloadStatus.FAILED, row?.status)
+        assertEquals(file.absolutePath, row?.filePath)
+        assertEquals(fullBytes.size.toLong(), row?.fileSize)
     }
 
     companion object {

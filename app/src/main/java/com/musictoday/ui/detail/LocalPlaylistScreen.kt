@@ -90,7 +90,10 @@ fun LocalPlaylistScreen(
                         ) {
                             val coverUrl = playlist.coverImageUrl
                                 ?: songs.firstOrNull()?.thumbnailUrl
-                            if (coverUrl != null) {
+                            // A9: "" / spasi dari DB diperlakukan seperti
+                            // null — AsyncImage(model = "") gagal diam-diam
+                            // (konvensi smallThumbnail).
+                            if (!coverUrl.isNullOrBlank()) {
                                 AsyncImage(
                                     model = coverUrl,
                                     contentDescription = "Cover ${playlist.name}",

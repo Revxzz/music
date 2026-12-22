@@ -1,0 +1,33 @@
+# Rust flags per target Android — dibaca Cargo dari repo root ke bawah,
+# jadi berlaku baik saat build dijalankan dari repo root maupun dari core/.
+#
+# Audit A6 (2026-12-22, APK v4): libmusictoday_core.so armeabi-v7a TIDAK
+# 16KB-aligned — semua segmen LOAD p_align=4096, segmen 2-4 tidak kongruen
+# mod 16384 — sehingga di perangkat Android 15 dengan page size 16 KB
+# dynamic linker tidak bisa memuat .so armv7 itu (arm64-v8a lolos karena
+# NDK r27 sudah default max-page-size=16384 untuk aarch64, tapi default
+# untuk 32-bit ARM tetap 4096). Akibat di perangkat 16 KB bila APK armv7
+# dipakai: load core gagal -> mode terdegradasi (bukan crash, karena
+# createSharedCore menangkap Throwable), tapi home/search/audio/unduhan
+# semua mati. NDK r28+ default 16 KB untuk semua target; .so v4 dibangun
+# dengan NDK 27.2.12479018 (core/BRIDGE.md), jadi flag di bawah WAJIB
+# sampai NDK naik ke r28 — jangan hapus tanpa cek ulang alignment .so
+# hasil rebuild (lihat core/BRIDGE.md § "Verifikasi alignment 16 KB").
+#
+# Flag resmi Android untuk NDK r27 ke bawah (developer.android.com,
+# "Support 16 KB page sizes"): -Wl,-z,max-page-size=16384 dan
+# -Wl,-z,common-page-size=16384. Diterapkan ke KEDUA target (arm64 sudah
+# lolos, tapi flag eksplisit melindunginya bila NDK/toolchain berubah).
+# Hanya berlaku saat build untuk target Android tersebut; `cargo test`
+# (host x86_64) tidak terpengaruh.
+[target.armv7-linux-androideabi]
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+    "-C", "link-arg=-Wl,-z,common-page-size=16384",
+]
+
+[target.aarch64-linux-android]
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+    "-C", "link-arg=-Wl,-z,common-page-size=16384",
+]

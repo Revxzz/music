@@ -5,6 +5,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.musictoday.data.local.LibraryRepository
 import com.musictoday.data.local.MusicDatabase
+import com.musictoday.data.local.PlaylistWithSongs
 import com.musictoday.data.local.Song
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -88,8 +89,11 @@ class LocalPlaylistViewModelTest {
      * (60 dtk per tes) lalu gagal. Ditemukan worker E6 (gelombang 50
      * agent, 2026-12-22) — file ini belum pernah dieksekusi di CI.
      */
-    private fun TestScope.viewModel(playlistId: Long) = LocalPlaylistViewModel(
-        repository,
+    private fun TestScope.viewModel(
+        playlistId: Long,
+        repo: LibraryRepository = repository,
+    ) = LocalPlaylistViewModel(
+        repo,
         playlistId,
         StandardTestDispatcher(testScheduler),
     )
@@ -206,5 +210,159 @@ class LocalPlaylistViewModelTest {
         val state = awaitState(vm, { it is LocalPlaylistUiState.Deleted }, "tidak jadi Deleted")
         assertTrue(state is LocalPlaylistUiState.Deleted)
         assertNull(repository.getPlaylist(id))
+    }
+
+    /**
+     * B5 — tiap kegagalan DB harus berujung state Error yang ramah, bukan
+     * crash. Sebelumnya tiga jalur error (load / removeSong /
+     * deletePlaylist) hanya "dilindungi" try/catch tanpa satu pun tes
+     * yang membuktikan jalur itu terpanggil saat runtime; jalur tambah
+     * lagu bahkan tidak punya pembungkus ViewModel. Stub
+     * [ThrowingLibraryRepository] melempar di satu metode dan
+     * mendelegasikan sisanya ke DB asli (L4).
+     */
+    @Test
+    fun load_gagalDb_stateError() = runTest {
+        val id = repository.createPlaylist("Campuran")
+        repository.addToPlaylist(id, songA)
+        val vm = viewModel(
+            id,
+            ThrowingLibraryRepository(db, ThrowingLibraryRepository.FailMethod.GET_PLAYLIST),
+        )
+
+        val state = awaitSettled(vm)
+        assertTrue(state is LocalPlaylistUiState.Error)
+        assertTrue(
+            (state as LocalPlaylistUiState.Error).message.startsWith("Gagal memuat playlist:"),
+        )
+    }
+
+    /** B5 — gagal hapus lagu: state Error, lagu TIDAK hilang dari DB. */
+    @Test
+    fun removeSong_gagalDb_stateError() = runTest {
+        val id = repository.createPlaylist("Campuran")
+        repository.addToPlaylist(id, songA)
+        repository.addToPlaylist(id, songB)
+        val vm = viewModel(
+            id,
+            ThrowingLibraryRepository(db, ThrowingLibraryRepository.FailMethod.REMOVE_FROM_PLAYLIST),
+        )
+        assertTrue(awaitSettled(vm) is LocalPlaylistUiState.Success)
+
+        vm.removeSong("AAA111")
+        val state = awaitState(
+            vm,
+            { it is LocalPlaylistUiState.Error },
+            "tidak jadi Error setelah removeSong gagal",
+        )
+        assertTrue(
+            (state as LocalPlaylistUiState.Error).message.startsWith("Gagal menghapus lagu:"),
+        )
+        assertEquals(listOf("AAA111", "BBB222"), repository.getPlaylist(id)?.songs?.map { it.id })
+    }
+
+    /** B5 — gagal hapus playlist: state Error, playlist TIDAK hilang dari DB. */
+    @Test
+    fun deletePlaylist_gagalDb_stateError() = runTest {
+        val id = repository.createPlaylist("Hapus Saya")
+        repository.addToPlaylist(id, songA)
+        val vm = viewModel(
+            id,
+            ThrowingLibraryRepository(db, ThrowingLibraryRepository.FailMethod.DELETE_PLAYLIST),
+        )
+        assertTrue(awaitSettled(vm) is LocalPlaylistUiState.Success)
+
+        vm.deletePlaylist()
+        val state = awaitState(
+            vm,
+            { it is LocalPlaylistUiState.Error },
+            "tidak jadi Error setelah deletePlaylist gagal",
+        )
+        assertTrue(
+            (state as LocalPlaylistUiState.Error).message.startsWith("Gagal menghapus playlist:"),
+        )
+        assertTrue(repository.getPlaylist(id) != null)
+    }
+
+    /** B5 — gagal tambah lagu: state Error, lagu TIDAK masuk ke DB. */
+    @Test
+    fun addSong_gagalDb_stateError() = runTest {
+        val id = repository.createPlaylist("Campuran")
+        repository.addToPlaylist(id, songA)
+        val vm = viewModel(
+            id,
+            ThrowingLibraryRepository(db, ThrowingLibraryRepository.FailMethod.ADD_TO_PLAYLIST),
+        )
+        assertTrue(awaitSettled(vm) is LocalPlaylistUiState.Success)
+
+        vm.addSong(songB)
+        val state = awaitState(
+            vm,
+            { it is LocalPlaylistUiState.Error },
+            "tidak jadi Error setelah addSong gagal",
+        )
+        assertTrue(
+            (state as LocalPlaylistUiState.Error).message.startsWith("Gagal menambah lagu:"),
+        )
+        assertEquals(listOf("AAA111"), repository.getPlaylist(id)?.songs?.map { it.id })
+    }
+
+    /** B5 — perilaku sukses addSong tidak berubah: lagu masuk, urutan posisi terjaga. */
+    @Test
+    fun addSong_sukses_menambahDanMemuatUlang() = runTest {
+        val id = repository.createPlaylist("Campuran")
+        repository.addToPlaylist(id, songA)
+        val vm = viewModel(id)
+        assertTrue(awaitSettled(vm) is LocalPlaylistUiState.Success)
+
+        vm.addSong(songB)
+        val state = awaitReload(vm)
+        assertTrue(state is LocalPlaylistUiState.Success)
+        assertEquals(
+            listOf("AAA111", "BBB222"),
+            (state as LocalPlaylistUiState.Success).playlist.songs.map { it.id },
+        )
+    }
+
+    /**
+     * B5 — stub yang melempar di SATU metode yang dipilih ([failOn]) dan
+     * mendelegasikan semua metode lain ke implementasi asli di atas DB
+     * in-memory setUp.
+     */
+    private class ThrowingLibraryRepository(
+        db: MusicDatabase,
+        private val failOn: FailMethod,
+    ) : LibraryRepository(db) {
+        enum class FailMethod {
+            GET_PLAYLIST, REMOVE_FROM_PLAYLIST, DELETE_PLAYLIST, ADD_TO_PLAYLIST,
+        }
+
+        override suspend fun getPlaylist(playlistId: Long): PlaylistWithSongs? {
+            if (failOn == FailMethod.GET_PLAYLIST) {
+                throw RuntimeException("simulasi gagal getPlaylist")
+            }
+            return super.getPlaylist(playlistId)
+        }
+
+        override suspend fun removeFromPlaylist(playlistId: Long, songId: String) {
+            if (failOn == FailMethod.REMOVE_FROM_PLAYLIST) {
+                throw RuntimeException("simulasi gagal removeFromPlaylist")
+            }
+            super.removeFromPlaylist(playlistId, songId)
+        }
+
+        override suspend fun deletePlaylist(playlistId: Long) {
+            if (failOn == FailMethod.DELETE_PLAYLIST) {
+                throw RuntimeException("simulasi gagal deletePlaylist")
+            }
+            super.deletePlaylist(playlistId)
+        }
+
+        override suspend fun addToPlaylist(playlistId: Long, song: Song) {
+            if (failOn == FailMethod.ADD_TO_PLAYLIST) {
+                throw RuntimeException("simulasi gagal addToPlaylist")
+            }
+            super.addToPlaylist(playlistId, song)
+        }
     }
 }

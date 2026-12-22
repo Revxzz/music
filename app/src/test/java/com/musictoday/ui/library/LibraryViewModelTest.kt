@@ -3,9 +3,11 @@ package com.musictoday.ui.library
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.musictoday.data.local.Download
 import com.musictoday.data.local.DownloadStatus
 import com.musictoday.data.local.LibraryRepository
 import com.musictoday.data.local.MusicDatabase
+import com.musictoday.data.local.PlaylistWithSongs
 import com.musictoday.data.local.Song
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -181,6 +183,138 @@ class LibraryViewModelTest {
         assertNull(vm.uiState.value.error)
     }
 
+    /**
+     * B5 — tiap kegagalan DB di refresh() harus berujung state Error yang
+     * ramah, bukan crash. Sebelumnya hanya getFavorites yang punya tes
+     * jalur error (init_gagalMemuat_errorBukanCrash); tiga panggilan
+     * lainnya (getHistory / getPlaylists / getDownloads) hanya
+     * "dilindungi" try/catch tanpa bukti runtime bahwa jalur itu
+     * terpanggil. Stub [ThrowingLibraryRepository] melempar di satu
+     * metode dan mendelegasikan sisanya ke DB asli.
+     */
+    @Test
+    fun refresh_gagalDiGetHistory_errorBukanCrash() = runTest {
+        val vm = LibraryViewModel(
+            ThrowingLibraryRepository(db, ThrowingLibraryRepository.FailMethod.HISTORY),
+            StandardTestDispatcher(testScheduler),
+        )
+        awaitLoaded(vm)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoading)
+        assertTrue(state.error?.startsWith("Gagal memuat library:") == true)
+    }
+
+    @Test
+    fun refresh_gagalDiGetPlaylists_errorBukanCrash() = runTest {
+        val vm = LibraryViewModel(
+            ThrowingLibraryRepository(db, ThrowingLibraryRepository.FailMethod.PLAYLISTS),
+            StandardTestDispatcher(testScheduler),
+        )
+        awaitLoaded(vm)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoading)
+        assertTrue(state.error?.startsWith("Gagal memuat library:") == true)
+    }
+
+    @Test
+    fun refresh_gagalDiGetDownloads_errorBukanCrash() = runTest {
+        val vm = LibraryViewModel(
+            ThrowingLibraryRepository(db, ThrowingLibraryRepository.FailMethod.DOWNLOADS),
+            StandardTestDispatcher(testScheduler),
+        )
+        awaitLoaded(vm)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoading)
+        assertTrue(state.error?.startsWith("Gagal memuat library:") == true)
+    }
+
+    /**
+     * B5 — gagal hapus favorit: error tampil sebagai banner (C4) di atas
+     * data yang sudah ada; lagu TIDAK hilang dari state dan tidak ada
+     * refresh ulang yang menelan layar (delete gagal -> return@launch,
+     * tanpa refresh()).
+     */
+    @Test
+    fun removeFavorite_gagal_errorBanner_dataTetapTampil() = runTest {
+        repository.addFavorite(songA)
+        val vm = LibraryViewModel(
+            ThrowingLibraryRepository(db, ThrowingLibraryRepository.FailMethod.REMOVE_FAVORITE),
+            StandardTestDispatcher(testScheduler),
+        )
+        awaitLoaded(vm)
+        assertEquals(listOf(songA), vm.uiState.value.favorites)
+
+        vm.removeFavorite(songA.id)
+        val state = awaitState(vm, { it.error != null }, "tidak menampilkan error hapus favorit")
+
+        assertFalse(state.isLoading)
+        assertTrue(state.error?.startsWith("Gagal menghapus favorit:") == true)
+        assertEquals(listOf(songA), state.favorites)
+    }
+
+    /**
+     * B5 — gagal hapus playlist: error banner, playlist tetap tampil
+     * (tidak ada refresh() setelah gagal), dan baris playlist TIDAK
+     * hilang dari DB.
+     */
+    @Test
+    fun deletePlaylist_gagal_errorBanner_playlistTetapTampil() = runTest {
+        val playlistId = repository.createPlaylist("Campuran")
+        repository.addToPlaylist(playlistId, songA)
+        val vm = LibraryViewModel(
+            ThrowingLibraryRepository(db, ThrowingLibraryRepository.FailMethod.DELETE_PLAYLIST),
+            StandardTestDispatcher(testScheduler),
+        )
+        awaitLoaded(vm)
+        assertEquals(1, vm.uiState.value.playlists.size)
+
+        vm.deletePlaylist(playlistId)
+        val state = awaitState(vm, { it.error != null }, "tidak menampilkan error hapus playlist")
+
+        assertFalse(state.isLoading)
+        assertTrue(state.error?.startsWith("Gagal menghapus playlist:") == true)
+        assertEquals(1, state.playlists.size)
+        assertEquals("Campuran", state.playlists[0].playlist.name)
+        assertEquals(1, repository.getPlaylists().size)
+    }
+
+    /** B5 — gagal buat playlist: error ramah, bukan crash; tidak ada refresh. */
+    @Test
+    fun createPlaylist_gagal_errorBukanCrash() = runTest {
+        val vm = LibraryViewModel(
+            ThrowingLibraryRepository(db, ThrowingLibraryRepository.FailMethod.CREATE_PLAYLIST),
+            StandardTestDispatcher(testScheduler),
+        )
+        awaitLoaded(vm)
+        assertNull(vm.uiState.value.error)
+
+        vm.createPlaylist("Baru")
+        val state = awaitState(vm, { it.error != null }, "tidak menampilkan error buat playlist")
+
+        assertFalse(state.isLoading)
+        assertTrue(state.error?.startsWith("Gagal membuat playlist:") == true)
+        assertTrue(state.playlists.isEmpty())
+    }
+
+    /** B5 — perilaku sukses createPlaylist tidak berubah: playlist muncul setelah reload. */
+    @Test
+    fun createPlaylist_sukses_memuatUlang() = runTest {
+        val vm = LibraryViewModel(repository, StandardTestDispatcher(testScheduler))
+        awaitLoaded(vm)
+        assertTrue(vm.uiState.value.playlists.isEmpty())
+
+        vm.createPlaylist("Baru")
+        awaitReload(vm)
+
+        val state = vm.uiState.value
+        assertNull(state.error)
+        assertEquals(1, state.playlists.size)
+        assertEquals("Baru", state.playlists[0].playlist.name)
+    }
+
     @Test
     fun init_gagalMemuat_errorBukanCrash() = runTest {
         // DULU tes ini memakai Room in-memory DB yang ditutup sebelum
@@ -217,6 +351,292 @@ class LibraryViewModelTest {
     private class FailingLibraryRepository(db: MusicDatabase) : LibraryRepository(db) {
         override suspend fun getFavorites(): List<Song> {
             throw RuntimeException("simulasi kegagalan memuat library")
+        }
+    }
+
+    /**
+    /**
+     * B4 — isi keempat seksi library di DB in-memory lewat repository
+     * (tanpa flag gagal yang menyala), lalu kembalikan id playlist yang
+     * dibuat. Dipakai tes kegagalan per seksi: seksi yang TIDAK gagal
+     * harus tetap tampil dengan data ini.
+     */
+    private suspend fun seedSemua(repository: LibraryRepository): Long {
+        repository.addFavorite(songA)
+        repository.addHistory(songB, playedAt = 1000L)
+        val playlistId = repository.createPlaylist("Campuran")
+        repository.addToPlaylist(playlistId, songA)
+        repository.markDownloaded(songA.id, "/data/data/com.musictoday/files/downloads/AAA111.opus")
+        return playlistId
+    }
+
+    @Test
+    fun refresh_gagalFavorit_bagianLainTetapTampil() = runTest {
+        val failingRepository = ConfigurableFailingRepository(db)
+        seedSemua(failingRepository)
+        failingRepository.failFavorites = true
+
+        val vm = LibraryViewModel(failingRepository, StandardTestDispatcher(testScheduler))
+        awaitLoaded(vm)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoading)
+        assertTrue(state.error?.startsWith("Gagal memuat library:") == true)
+        assertTrue(state.error?.contains("favorit") == true)
+        assertTrue(state.favorites.isEmpty())
+        assertEquals(listOf(songB), state.history)
+        assertEquals(1, state.playlists.size)
+        assertEquals(listOf(songA), state.playlists[0].songs)
+        assertEquals(1, state.downloads.size)
+        assertEquals(songA.id, state.downloads[0].songId)
+    }
+
+    @Test
+    fun refresh_gagalRiwayat_bagianLainTetapTampil() = runTest {
+        val failingRepository = ConfigurableFailingRepository(db)
+        seedSemua(failingRepository)
+        failingRepository.failHistory = true
+
+        val vm = LibraryViewModel(failingRepository, StandardTestDispatcher(testScheduler))
+        awaitLoaded(vm)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoading)
+        assertTrue(state.error?.startsWith("Gagal memuat library:") == true)
+        assertTrue(state.error?.contains("riwayat") == true)
+        assertEquals(listOf(songA), state.favorites)
+        assertTrue(state.history.isEmpty())
+        assertEquals(1, state.playlists.size)
+        assertEquals(1, state.downloads.size)
+    }
+
+    @Test
+    fun refresh_gagalPlaylist_bagianLainTetapTampil() = runTest {
+        val failingRepository = ConfigurableFailingRepository(db)
+        seedSemua(failingRepository)
+        failingRepository.failPlaylists = true
+
+        val vm = LibraryViewModel(failingRepository, StandardTestDispatcher(testScheduler))
+        awaitLoaded(vm)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoading)
+        assertTrue(state.error?.startsWith("Gagal memuat library:") == true)
+        assertTrue(state.error?.contains("playlist") == true)
+        assertEquals(listOf(songA), state.favorites)
+        assertEquals(listOf(songB), state.history)
+        assertTrue(state.playlists.isEmpty())
+        assertEquals(1, state.downloads.size)
+    }
+
+    @Test
+    fun refresh_gagalUnduhan_bagianLainTetapTampil() = runTest {
+        val failingRepository = ConfigurableFailingRepository(db)
+        seedSemua(failingRepository)
+        failingRepository.failDownloads = true
+
+        val vm = LibraryViewModel(failingRepository, StandardTestDispatcher(testScheduler))
+        awaitLoaded(vm)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoading)
+        assertTrue(state.error?.startsWith("Gagal memuat library:") == true)
+        assertTrue(state.error?.contains("unduhan") == true)
+        assertEquals(listOf(songA), state.favorites)
+        assertEquals(listOf(songB), state.history)
+        assertEquals(1, state.playlists.size)
+        assertTrue(state.downloads.isEmpty())
+    }
+
+    @Test
+    fun refresh_gagalSebagian_dataLamaDipertahankan() = runTest {
+        val failingRepository = ConfigurableFailingRepository(db)
+        seedSemua(failingRepository)
+        val vm = LibraryViewModel(failingRepository, StandardTestDispatcher(testScheduler))
+        awaitLoaded(vm)
+        assertEquals(listOf(songB), vm.uiState.value.history)
+
+        // Muat ulang dengan riwayat gagal: seksi gagal memakai data lama
+        // (bukan dikosongkan), seksi lain dimuat ulang seperti biasa.
+        failingRepository.failHistory = true
+        vm.refresh()
+        awaitReload(vm)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoading)
+        assertTrue(state.error?.contains("riwayat") == true)
+        assertEquals(listOf(songB), state.history)
+        assertEquals(listOf(songA), state.favorites)
+        assertEquals(1, state.playlists.size)
+        assertEquals(1, state.downloads.size)
+    }
+
+    @Test
+    fun refresh_gagalLaluBerhasil_errorHilang() = runTest {
+        val failingRepository = ConfigurableFailingRepository(db)
+        seedSemua(failingRepository)
+        failingRepository.failHistory = true
+        val vm = LibraryViewModel(failingRepository, StandardTestDispatcher(testScheduler))
+        awaitLoaded(vm)
+        assertTrue(vm.uiState.value.error?.contains("riwayat") == true)
+
+        // "Coba lagi" setelah sumber gagal pulih: error hilang, data lengkap.
+        failingRepository.failHistory = false
+        vm.refresh()
+        awaitReload(vm)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoading)
+        assertNull(state.error)
+        assertEquals(listOf(songB), state.history)
+        assertEquals(listOf(songA), state.favorites)
+    }
+
+    @Test
+    fun removeFavorite_gagal_errorBukanCrash_dataUtuh() = runTest {
+        val failingRepository = ConfigurableFailingRepository(db)
+        failingRepository.addFavorite(songA)
+        failingRepository.addFavorite(songB)
+        val vm = LibraryViewModel(failingRepository, StandardTestDispatcher(testScheduler))
+        awaitLoaded(vm)
+        assertEquals(listOf(songB, songA), vm.uiState.value.favorites)
+
+        failingRepository.failRemoveFavorite = true
+        vm.removeFavorite(songA.id)
+        awaitError(vm)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoading)
+        assertTrue(state.error?.startsWith("Gagal menghapus favorit:") == true)
+        assertEquals(listOf(songB, songA), state.favorites)
+    }
+
+    @Test
+    fun deletePlaylist_gagal_errorBukanCrash_dataUtuh() = runTest {
+        val failingRepository = ConfigurableFailingRepository(db)
+        val playlistId = failingRepository.createPlaylist("Campuran")
+        failingRepository.addToPlaylist(playlistId, songA)
+        val vm = LibraryViewModel(failingRepository, StandardTestDispatcher(testScheduler))
+        awaitLoaded(vm)
+        assertEquals(1, vm.uiState.value.playlists.size)
+
+        failingRepository.failDeletePlaylist = true
+        vm.deletePlaylist(playlistId)
+        awaitError(vm)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoading)
+        assertTrue(state.error?.startsWith("Gagal menghapus playlist:") == true)
+        assertEquals(1, state.playlists.size)
+        assertEquals("Campuran", state.playlists[0].playlist.name)
+    }
+
+    /**
+     * B4 — stub [LibraryRepository] yang gagal secara deterministik per
+     * jalur, dikendalikan lewat flag. Metode yang tidak gagal meneruskan
+     * ke implementasi asli di atas DB in-memory, jadi tes memakai data
+     * nyata untuk seksi yang sehat. Pola yang sama dengan
+     * [FailingLibraryRepository] (menutup DB bukan simulasi yang valid —
+     * Room membuka ulang DB in-memory yang kosong).
+     */
+
+    /**
+     * B4 — stub [LibraryRepository] yang gagal secara deterministik per
+     * jalur, dikendalikan lewat flag. Metode yang tidak gagal meneruskan
+     * ke implementasi asli di atas DB in-memory, jadi tes memakai data
+     * nyata untuk seksi yang sehat. Pola yang sama dengan
+     * [FailingLibraryRepository] (menutup DB bukan simulasi yang valid —
+     * Room membuka ulang DB in-memory yang kosong).
+     */
+    private class ConfigurableFailingRepository(db: MusicDatabase) : LibraryRepository(db) {
+        var failFavorites = false
+        var failHistory = false
+        var failPlaylists = false
+        var failDownloads = false
+        var failRemoveFavorite = false
+        var failDeletePlaylist = false
+
+        override suspend fun getFavorites(): List<Song> {
+            if (failFavorites) throw RuntimeException("gagal favorit")
+            return super.getFavorites()
+        }
+
+        override suspend fun getHistory(limit: Int): List<Song> {
+            if (failHistory) throw RuntimeException("gagal riwayat")
+            return super.getHistory(limit)
+        }
+
+        override suspend fun getPlaylists(): List<PlaylistWithSongs> {
+            if (failPlaylists) throw RuntimeException("gagal playlist")
+            return super.getPlaylists()
+        }
+
+        override suspend fun getDownloads(): List<Download> {
+            if (failDownloads) throw RuntimeException("gagal unduhan")
+            return super.getDownloads()
+        }
+
+        override suspend fun removeFavorite(songId: String) {
+            if (failRemoveFavorite) throw RuntimeException("gagal hapus favorit")
+            super.removeFavorite(songId)
+        }
+
+        override suspend fun deletePlaylist(playlistId: Long) {
+            if (failDeletePlaylist) throw RuntimeException("gagal hapus playlist")
+            super.deletePlaylist(playlistId)
+        }
+    }
+
+    /**
+     * B5 — stub yang melempar di SATU metode yang dipilih ([failOn]) dan
+     * mendelegasikan semua metode lain ke implementasi asli di atas DB
+     * in-memory setUp. Dipakai tes jalur error refresh() /
+     * removeFavorite() / deletePlaylist() / createPlaylist(): tiap tes
+     * membuktikan jalur error ViewModel-nya benar-benar terpanggil saat
+     * runtime (L4), bukan hanya try/catch yang tertulis di kode.
+     */
+    private class ThrowingLibraryRepository(
+        db: MusicDatabase,
+        private val failOn: FailMethod,
+    ) : LibraryRepository(db) {
+        enum class FailMethod {
+            HISTORY, PLAYLISTS, DOWNLOADS, REMOVE_FAVORITE, DELETE_PLAYLIST, CREATE_PLAYLIST,
+        }
+
+        override suspend fun getHistory(limit: Int): List<Song> {
+            if (failOn == FailMethod.HISTORY) throw RuntimeException("simulasi gagal getHistory")
+            return super.getHistory(limit)
+        }
+
+        override suspend fun getPlaylists(): List<PlaylistWithSongs> {
+            if (failOn == FailMethod.PLAYLISTS) throw RuntimeException("simulasi gagal getPlaylists")
+            return super.getPlaylists()
+        }
+
+        override suspend fun getDownloads(): List<Download> {
+            if (failOn == FailMethod.DOWNLOADS) throw RuntimeException("simulasi gagal getDownloads")
+            return super.getDownloads()
+        }
+
+        override suspend fun removeFavorite(songId: String) {
+            if (failOn == FailMethod.REMOVE_FAVORITE) {
+                throw RuntimeException("simulasi gagal removeFavorite")
+            }
+            super.removeFavorite(songId)
+        }
+
+        override suspend fun deletePlaylist(playlistId: Long) {
+            if (failOn == FailMethod.DELETE_PLAYLIST) {
+                throw RuntimeException("simulasi gagal deletePlaylist")
+            }
+            super.deletePlaylist(playlistId)
+        }
+
+        override suspend fun createPlaylist(name: String): Long {
+            if (failOn == FailMethod.CREATE_PLAYLIST) {
+                throw RuntimeException("simulasi gagal createPlaylist")
+            }
+            return super.createPlaylist(name)
         }
     }
 
@@ -277,6 +697,14 @@ class LibraryViewModelTest {
      */
     private suspend fun TestScope.awaitLoaded(vm: LibraryViewModel): LibraryUiState =
         awaitState(vm, { !it.isLoading }, "tidak selesai loading")
+
+    /**
+     * Tunggu error tampil (dipakai jalur hapus yang gagal: removeFavorite/
+     * deletePlaylist tidak menyalakan isLoading, jadi [awaitReload] tidak
+     * berlaku — ia akan menunggu loading yang tidak pernah nyala).
+     */
+    private suspend fun TestScope.awaitError(vm: LibraryViewModel): LibraryUiState =
+        awaitState(vm, { it.error != null }, "tidak menampilkan error")
 
     /**
      * Tunggu satu siklus muat ulang selesai (dipicu refresh(),

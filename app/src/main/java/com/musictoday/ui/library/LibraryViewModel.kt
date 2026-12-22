@@ -53,32 +53,70 @@ class LibraryViewModel(
         refresh()
     }
 
-    /** Muat ulang semua bagian library: favorit, riwayat, playlist, unduhan. */
+    /**
+     * Muat ulang semua bagian library: favorit, riwayat, playlist, unduhan.
+     * B4: tiap seksi dimuat terpisah — satu seksi gagal TIDAK membuang
+     * seksi lain yang sudah berhasil (dulu satu `try` untuk keempat
+     * query: gagal di getHistory() saja membuat favorit/playlist/unduhan
+     * yang sudah terambil ikut hilang, layar jadi kosong + error).
+     * Seksi yang gagal memakai data muatan sebelumnya (bukan dikosongkan),
+     * dan semua kegagalan dikumpulkan jadi satu pesan error ramah
+     * ("Gagal memuat library: <seksi>: <pesan>; ..."). Bila semua seksi
+     * berhasil, state yang dihasilkan identik dengan sebelumnya
+     * (error null) — perilaku sukses tidak berubah.
+     */
     fun refresh() {
         scope.launch {
             _uiState.update { it.copy(isLoading = true, error = null) }
-            try {
-                val favorites = repository.getFavorites()
-                val history = repository.getHistory()
-                val playlists = repository.getPlaylists()
-                val downloads = repository.getDownloads()
-                _uiState.value = LibraryUiState(
-                    isLoading = false,
-                    favorites = favorites,
-                    history = history,
-                    playlists = playlists,
-                    downloads = downloads,
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        error = "Gagal memuat library: ${e.message ?: "kesalahan tidak diketahui"}",
-                    )
-                }
+            val previous = _uiState.value
+            val failures = mutableListOf<String>()
+            val favorites = loadSection("favorit", previous.favorites, failures) {
+                repository.getFavorites()
             }
+            val history = loadSection("riwayat", previous.history, failures) {
+                repository.getHistory()
+            }
+            val playlists = loadSection("playlist", previous.playlists, failures) {
+                repository.getPlaylists()
+            }
+            val downloads = loadSection("unduhan", previous.downloads, failures) {
+                repository.getDownloads()
+            }
+            _uiState.value = LibraryUiState(
+                isLoading = false,
+                favorites = favorites,
+                history = history,
+                playlists = playlists,
+                downloads = downloads,
+                error = if (failures.isEmpty()) {
+                    null
+                } else {
+                    "Gagal memuat library: ${failures.joinToString("; ")}"
+                },
+            )
+        }
+    }
+
+    /**
+     * Muat satu seksi library; bila gagal, catat pesannya (dengan label
+     * seksi) dan kembalikan data muatan sebelumnya supaya konten yang
+     * sudah ada tidak hilang. CancellationException diteruskan — sama
+     * seperti pola catch di ViewModel lain — supaya pembatalan scope
+     * tidak disamarkan jadi error.
+     */
+    private suspend fun <T> loadSection(
+        label: String,
+        previous: T,
+        failures: MutableList<String>,
+        load: suspend () -> T,
+    ): T {
+        return try {
+            load()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failures += "$label: ${e.message ?: "kesalahan tidak diketahui"}"
+            previous
         }
     }
 
@@ -112,6 +150,34 @@ class LibraryViewModel(
                 _uiState.update {
                     it.copy(
                         error = "Gagal menghapus playlist: ${e.message ?: "kesalahan tidak diketahui"}",
+                    )
+                }
+                return@launch
+            }
+            refresh()
+        }
+    }
+
+    /**
+     * Buat playlist baru, lalu muat ulang library (B5).
+     *
+     * Sebelumnya [LibraryRepository.createPlaylist] tidak punya pembungkus
+     * ViewModel sama sekali — tidak ada jalur yang mengubah kegagalan DB
+     * saat membuat playlist menjadi state Error yang ramah. Pola sama
+     * dengan [deletePlaylist]. Belum dipanggil layar mana pun, jadi tidak
+     * ada perubahan perilaku aplikasi; yang ditambah hanya jalur
+     * terlindung + tesnya.
+     */
+    fun createPlaylist(name: String) {
+        scope.launch {
+            try {
+                repository.createPlaylist(name)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        error = "Gagal membuat playlist: ${e.message ?: "kesalahan tidak diketahui"}",
                     )
                 }
                 return@launch

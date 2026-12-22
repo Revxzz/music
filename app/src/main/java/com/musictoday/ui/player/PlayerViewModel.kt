@@ -36,6 +36,14 @@ data class PlayerUiState(
     val coverUrl: String? = null,
     val duration: String? = null,
     val isPlaying: Boolean = false,
+    /** D4: posisi playback saat ini (ms) — progress bar; 0 bila belum ada. */
+    val positionMs: Long = 0,
+    /** D4: durasi lagu saat ini (ms) — batas atas progress bar; 0 = tidak diketahui. */
+    val durationMs: Long = 0,
+    /** D4: antrean dalam urutan putar (lihat [PlayerRepository.queueInPlayOrder]). */
+    val queue: List<QueueTrack> = emptyList(),
+    /** D4: indeks lagu saat ini di dalam [queue]; -1 bila di luar antrean. */
+    val queueCurrentIndex: Int = -1,
     val sleepTimerMinutes: Int? = null,
     val isShuffleEnabled: Boolean = false,
     val repeatMode: RepeatMode = RepeatMode.OFF,
@@ -68,6 +76,21 @@ fun MusicItem.toQueueTrack(): QueueTrack = QueueTrack(
     artist = artists.joinToString(", ") { it.name },
     durationSeconds = durationSeconds?.toLong(),
     coverUrl = smallThumbnail()?.url,
+)
+
+/**
+ * [Song] lokal dari satu [QueueTrack] — dipakai aksi "Tambah ke playlist"
+ * (D1): lagu dari daftar remote (Home/Search) disimpan ke Room lewat
+ * [com.musictoday.data.local.LibraryRepository.addToPlaylist], yang
+ * lebih dulu menyisipkan metadata lagu ke tabel `songs`.
+ */
+fun QueueTrack.toSong(): Song = Song(
+    id = id,
+    title = title,
+    artistName = artist,
+    albumName = "",
+    durationSeconds = durationSeconds?.toInt() ?: 0,
+    thumbnailUrl = coverUrl,
 )
 
 /**
@@ -165,8 +188,15 @@ private fun formatDuration(seconds: Long): String =
  * tidak bisa memajukan lagu lebih cepat dari audio yang benar-benar
  * sudah diputar. Timer durasi dihapus total (Fix Pass 3 item 3).
  * Keterbatasan fallback: butuh durasi metadata yang benar; bila
- * durasi tidak diketahui/salah, pengamat tidak jalan (sama seperti
- * timer lama) — jalur listener tidak punya keterbatasan ini.
+ * durasi tidak diketahui/salah, deteksi selesai tidak jalan (sama
+ * seperti timer lama) — jalur listener tidak punya keterbatasan ini.
+ *
+ * D4: pengamat yang sama JUGA memutakhirkan progress bar — cuplikan
+ * posisi/durasi ditulis ke state (`positionMs`/`durationMs`) tiap
+ * 500 ms selama lagu diputar, TERLEPAS dari [playbackEnded] dan
+ * auto-advance. Hanya deteksi selesai yang tetap khusus fallback
+ * (lihat [startPositionWatch]); dengan [playbackEnded] dipasok
+ * (jalur produksi), pengamat tidak memajukan lagu.
  *
  * Anti autoplay ganda: [onSongFinished] menerima id lagu yang selesai
  * dan hanya bereaksi bila id itu MASIH lagu saat ini, plus penanda
@@ -216,8 +246,15 @@ class PlayerViewModel(
     private var prefetchedStream: StreamInfo? = null
     private var prefetchedStreamId: String? = null
 
-    /** Pengamat posisi fallback (Fix Pass 3 item 3); jalan hanya bila [playbackEnded] null. */
+    /** Pengamat posisi (Fix Pass 3 item 3, diperluas D4): progress bar + deteksi selesai fallback. */
     private var positionWatchJob: Job? = null
+
+    /**
+     * D4: true selama user menggeser slider seek — pengamat posisi
+     * tidak boleh menimpa posisi yang sedang digeser (slider akan
+     * meloncat kembali). Direset [seekTo].
+     */
+    private var isSeeking: Boolean = false
 
     /**
      * Id lagu yang ended-nya sudah ditangani (anti autoplay ganda);
@@ -258,11 +295,23 @@ class PlayerViewModel(
         // F3: isi antrean repository dari daftar yang ditap sebelum memuat.
         if (initialQueue.isNotEmpty()) {
             initialQueue.forEach { if (it.title.isNotBlank()) trackMeta[it.id] = it }
-            player.setQueue(initialQueue.map { it.id }, initialQueueIndex)
-            currentSongId = player.currentSongId
-                ?: initialQueue[initialQueueIndex.coerceIn(initialQueue.indices)].id
+            // B3: setQueue di konstruktor TIDAK BOLEH membunuh pembuatan
+            // ViewModel (crash saat membuka layar Player) — kegagalan
+            // antrean ditangkap dan load() tetap jalan untuk lagu
+            // target, supaya lagu masih bisa diputar manual. Error di
+            // sini bisa terhapus oleh load() yang sukses (load selalu
+            // mereset error di awal — semantik yang sudah ada); yang
+            // dijamin adalah konstruksi tidak pernah melempar.
+            try {
+                player.setQueue(initialQueue.map { it.id }, initialQueueIndex)
+                currentSongId = player.currentSongId
+                    ?: initialQueue[initialQueueIndex.coerceIn(initialQueue.indices)].id
+            } catch (e: Exception) {
+                _uiState.update { it.copy(error = "Gagal memuat antrean lagu. Coba lagi.") }
+            }
             _uiState.update { it.copy(songId = currentSongId) }
         }
+        refreshQueueState()
         load(currentSongId, autoplayAfterLoad = autoplay, alreadyPlayingThis = alreadyPlayingTarget)
         // I2: amati jalur error bersama milik repository — kegagalan dari
         // PlaybackService (jalur background) tampil di state error juga.
@@ -360,6 +409,8 @@ class PlayerViewModel(
                             title = cached.title,
                             artist = cached.artist.ifBlank { "Artis tidak diketahui" },
                             duration = cached.durationSeconds?.let(::formatDuration),
+                            durationMs = cached.durationSeconds?.times(1000) ?: 0L,
+                            positionMs = 0L,
                             error = null,
                         )
                     }
@@ -382,10 +433,14 @@ class PlayerViewModel(
                             title = stream.title.ifBlank { "Judul tidak diketahui" },
                             artist = stream.author.ifBlank { "Artis tidak diketahui" },
                             duration = stream.duration,
+                            durationMs = stream.durationSeconds?.toLong()?.times(1000) ?: 0L,
+                            positionMs = 0L,
                             error = null,
                         )
                     }
                 }
+                // D4: metadata lagu ini bisa melengkapi judul antrean.
+                refreshQueueState()
                 // Lagu sedang diputar (mis. setelah next()/previous()):
                 // mulai pengamat posisi fallback untuk lagu ini.
                 if (_uiState.value.isPlaying) startPositionWatch()
@@ -393,6 +448,57 @@ class PlayerViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // D2: metadata lagu lokal tidak butuh jaringan — bila
+                // audio() gagal (mis. offline) tapi file unduhannya
+                // ada, tampilkan lagu dengan judul pengganti dan tetap
+                // autoplay (playNow → player.play → resolve lokal);
+                // bila file-nya hilang, pesannya spesifik ("unduh
+                // ulang"), bukan "periksa koneksi". Pemeriksaan lokal
+                // jalan di [dispatcher] (IO): lookup produksi membaca
+                // Room secara blocking dan tidak boleh menahan main
+                // thread. Tanpa localAudioSource kedua pemeriksaan
+                // false dan perilaku lama tidak berubah.
+                val (isMissing, isLocal) = withContext(dispatcher) {
+                    player.isLocalFileMissing(id) to player.isLocallyAvailable(id)
+                }
+                when {
+                    isMissing -> _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            error = "File lagu tidak ditemukan di perangkat. " +
+                                "Unduh ulang lagu ini.",
+                        )
+                    }
+                    isLocal -> {
+                        val cached = trackMeta[id]?.takeIf { it.title.isNotBlank() }
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                songId = id,
+                                title = cached?.title ?: "Judul tidak diketahui",
+                                artist = cached?.artist?.ifBlank { "Artis tidak diketahui" }
+                                    ?: "Artis tidak diketahui",
+                                duration = cached?.durationSeconds?.let(::formatDuration),
+                                error = null,
+                            )
+                        }
+                        if (_uiState.value.isPlaying) startPositionWatch()
+                        if (autoplayAfterLoad) playNowAsync(alreadyPlayingThis)
+                    }
+                    else -> _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            error = "Gagal memuat lagu. Periksa koneksi lalu coba lagi.",
+                        )
+                    }
+                }
+            } catch (e: LinkageError) {
+                // B6: sama seperti Artist/AlbumViewModel — kegagalan
+                // jembatan native dari repository.audio(id) adalah Error,
+                // bukan Exception; tanpa ini, tap lagu dari layar detail
+                // (initialQueue + autoplay → load ini) crash saat bridge
+                // native gagal. Error fatal JVM lain sengaja tidak
+                // ditangkap.
                 _uiState.update {
                     it.copy(
                         isLoading = false,
@@ -452,6 +558,20 @@ class PlayerViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        error = player.playbackError.value
+                            ?: "Gagal memutar lagu. Coba lagi.",
+                    )
+                }
+            } catch (e: LinkageError) {
+                // B6: sama seperti load() di atas — kegagalan jembatan
+                // native dari player.play(id) (AudioSource → audio())
+                // adalah Error; tanpa ini, tap lagu dari layar detail
+                // (autoplay → playNowAsync ini) crash saat bridge native
+                // gagal. playGuarded di PlayerRepository tidak mengisi
+                // playbackError untuk Error ini, jadi pesan fallback yang
+                // tampil.
                 _uiState.update {
                     it.copy(
                         error = player.playbackError.value
@@ -731,13 +851,97 @@ class PlayerViewModel(
     }
 
     /**
+     * D4: pratinjau geser slider — posisi state ikut jari user TANPA
+     * memanggil ExoPlayer (seek tiap tick drag akan tersendat); seek
+     * nyata terjadi sekali di [seekTo] saat jari dilepas. Posisi
+     * dijepit ke [0, durasi] bila durasi diketahui.
+     */
+    fun seekPreview(positionMs: Long) {
+        val duration = _uiState.value.durationMs
+        val clamped = if (duration > 0) positionMs.coerceIn(0L, duration)
+            else positionMs.coerceAtLeast(0L)
+        isSeeking = true
+        _uiState.update { it.copy(positionMs = clamped) }
+    }
+
+    /**
+     * D4: lompat ke posisi (ms) — dipanggil saat geser slider selesai.
+     * Mendelegasikan ke [PlayerRepository.seekTo] (ExoPlayer) lewat
+     * [dispatcher] seperti kontrol putar lainnya; posisi state
+     * diperbarui optimistis supaya slider tidak meloncat balik sebelum
+     * tick pengamat berikutnya. Gagal → pesan error Indonesia, bukan crash.
+     * Tanpa lagu (songId kosong) = no-op.
+     */
+    fun seekTo(positionMs: Long) {
+        if (_uiState.value.songId.isBlank()) return
+        val duration = _uiState.value.durationMs
+        val clamped = if (duration > 0) positionMs.coerceIn(0L, duration)
+            else positionMs.coerceAtLeast(0L)
+        isSeeking = false
+        _uiState.update { it.copy(positionMs = clamped) }
+        viewModelScope.launch {
+            try {
+                withContext(dispatcher) { player.seekTo(clamped) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        error = player.playbackError.value
+                            ?: "Gagal melompat ke posisi lagu. Coba lagi.",
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * D4: tap lagu di antrean tampilan → pindah ke lagu itu (stop dulu
+     * lalu putar, jalur yang sama dengan [next] berargumen). Tap lagu
+     * yang sedang diputar = no-op (tidak memutar ulang dari awal);
+     * id di luar antrean diabaikan.
+     */
+    fun playQueueTrack(id: String) {
+        if (id == currentSongId) return
+        if (id !in player.queue) return
+        next(id)
+    }
+
+    /**
+     * D4: sinkronkan antrean tampilan dari antrean putar repository +
+     * cache metadata [trackMeta]. Lagu yang metadatanya belum diketahui
+     * (belum pernah diputar / bukan dari daftar yang ditap) tampil
+     * dengan judul kosong — layar menggantinya "Judul tidak diketahui".
+     * Dipanggil tiap kali antrean atau metadata berubah (init /
+     * setQueue / playQueue / load selesai).
+     */
+    private fun refreshQueueState() {
+        val ids = player.queueInPlayOrder
+        _uiState.update {
+            it.copy(
+                queue = ids.map { id -> trackMeta[id] ?: QueueTrack(id = id) },
+                queueCurrentIndex = ids.indexOf(currentSongId),
+            )
+        }
+    }
+
+    /**
      * Isi antrean pemutaran (N3) dan muat info lagu awalnya.
      * Tidak memulai pemutaran — user menekan Putar sendiri.
+     * B3: kegagalan setQueue (repository/engine) → error Indonesia,
+     * bukan lemparan ke pemanggil UI (onClick Compose yang melempar =
+     * crash). Tanpa antrean yang terisi, load() tidak dipanggil.
      */
     fun setQueue(ids: List<String>, startIndex: Int = 0) {
-        player.setQueue(ids, startIndex)
+        try {
+            player.setQueue(ids, startIndex)
+        } catch (e: Exception) {
+            _uiState.update { it.copy(error = "Gagal memuat antrean lagu. Coba lagi.") }
+            return
+        }
         val id = player.currentSongId ?: return
         currentSongId = id
+        refreshQueueState()
         load(id)
     }
 
@@ -755,10 +959,18 @@ class PlayerViewModel(
         val targetId = tracks[startIndex.coerceIn(tracks.indices)].id
         val alreadyPlayingTarget = player.isPlaying && player.currentSongId == targetId
         tracks.forEach { if (it.title.isNotBlank()) trackMeta[it.id] = it }
-        player.setQueue(tracks.map { it.id }, startIndex)
+        // B3: sama seperti setQueue — kegagalan mengisi antrean → error
+        // Indonesia, bukan lemparan ke pemanggil UI; lagu tidak diputar.
+        try {
+            player.setQueue(tracks.map { it.id }, startIndex)
+        } catch (e: Exception) {
+            _uiState.update { it.copy(error = "Gagal memuat antrean lagu. Coba lagi.") }
+            return
+        }
         val id = player.currentSongId
             ?: tracks[startIndex.coerceIn(tracks.indices)].id
         currentSongId = id
+        refreshQueueState()
         load(id, autoplayAfterLoad = true, alreadyPlayingThis = alreadyPlayingTarget)
     }
 
@@ -787,29 +999,59 @@ class PlayerViewModel(
     }
 
     /**
-     * Pengamat posisi fallback (Fix Pass 3 item 3): cuplik posisi
+     * Pengamat posisi (Fix Pass 3 item 3, diperluas D4): cuplik posisi
      * playback nyata ExoPlayer (`player.positionMs`) tiap
-     * [POSITION_SAMPLE_INTERVAL_MS] selama lagu diputar; saat posisi
-     * mencapai durasi lagu yang diketahui, panggil [onSongFinished].
-     * Posisi ExoPlayer diam saat buffering — tidak seperti timer durasi
-     * lama, pengamat ini tidak memajukan lagu lebih cepat dari audio
-     * yang benar-benar sudah diputar. Tidak jalan bila [playbackEnded]
-     * dipasok (sinyal listener yang punya), bila auto-advance tidak
-     * aktif, atau bila durasi lagu tidak diketahui.
+     * [POSITION_SAMPLE_INTERVAL_MS] selama lagu diputar, dan tulis ke
+     * state (`positionMs`/`durationMs`) supaya progress bar BERJALAN.
+     * Durasi diambil dari player bila diketahui, kalau tidak dari
+     * metadata antrean ([trackMeta]) — jadi bar tetap punya batas atas
+     * meski ExoPlayer belum melaporkan durasi. Selama user menggeser
+     * slider ([isSeeking]) posisi state TIDAK ditimpa.
+     *
+     * Deteksi lagu selesai (fallback) TIDAK berubah: hanya bila
+     * [playbackEnded] null DAN auto-advance aktif DAN durasi metadata
+     * diketahui, posisi yang mencapai durasi memanggil
+     * [onSongFinished]. Bila [playbackEnded] dipasok (sinyal STATE_ENDED
+     * listener), pengamat HANYA memutakhirkan progress — tidak
+     * memajukan lagu (tes `pengamatPosisiMatiBilaFlowEndedDipasok`).
+     *
+     * Loop while(true)+delay ini sengaja TIDAK diubah strukturnya:
+     * tes membatalkan viewModelScope di `finally` runVmTest (perbaikan
+     * hang cd18f73) — jangan ganti pola ini dengan timer lain.
      */
     private fun startPositionWatch() {
-        if (playbackEnded != null) return
-        if (!autoAdvanceEnabled) return
         stopPositionWatch()
-        val durationMs = trackMeta[currentSongId]?.durationSeconds?.times(1000) ?: return
-        if (durationMs <= 0) return
+        val durationMs = trackMeta[currentSongId]?.durationSeconds?.times(1000)
+        val endDetection = playbackEnded == null && autoAdvanceEnabled &&
+            durationMs != null && durationMs > 0
         val watchingId = currentSongId
         positionWatchJob = viewModelScope.launch {
             while (true) {
                 delay(POSITION_SAMPLE_INTERVAL_MS)
                 if (currentSongId != watchingId) return@launch
                 if (!_uiState.value.isPlaying) return@launch
-                if (player.positionMs >= durationMs) {
+                // B3: baca posisi TIDAK BOLEH membunuh coroutine pengamat
+                // (lemparan tak tertangkap di viewModelScope = crash).
+                // Repository sudah mendegradasi posisi gagal ke 0, jadi
+                // cabang ini hanya pertahanan kedua; bila tetap melempar,
+                // pengamat berhenti + error tampil, audio tidak terganggu.
+                val pos = try {
+                    player.positionMs
+                } catch (e: Exception) {
+                    stopPositionWatch()
+                    _uiState.update {
+                        it.copy(
+                            error = "Gagal memantau posisi lagu. " +
+                                "Lagu berikutnya mungkin tidak diputar otomatis.",
+                        )
+                    }
+                    return@launch
+                }
+                val dur = player.durationMs.takeIf { it > 0 } ?: durationMs ?: 0L
+                if (!isSeeking) {
+                    _uiState.update { it.copy(positionMs = pos, durationMs = dur) }
+                }
+                if (endDetection && pos >= durationMs!!) {
                     onSongFinished(watchingId)
                     return@launch // sudah ditangani; lagu berikut memulai pengamat baru
                 }
@@ -827,28 +1069,52 @@ class PlayerViewModel(
         private const val POSITION_SAMPLE_INTERVAL_MS = 500L
     }
 
-    /** Nyalakan/matikan shuffle antrean (N3). */
+    /**
+     * Nyalakan/matikan shuffle antrean (N3).
+     * B3: kegagalan repository → error Indonesia, bukan lemparan ke
+     * pemanggil UI (tombol di PlayerScreen).
+     */
     fun toggleShuffle() {
-        player.setShuffleMode(!player.shuffleEnabled.value)
+        try {
+            player.setShuffleMode(!player.shuffleEnabled.value)
+        } catch (e: Exception) {
+            _uiState.update { it.copy(error = "Gagal mengubah mode acak. Coba lagi.") }
+        }
     }
 
-    /** Putar mode pengulangan: OFF → ALL → ONE → OFF (N3). */
+    /**
+     * Putar mode pengulangan: OFF → ALL → ONE → OFF (N3).
+     * B3: sama seperti [toggleShuffle] — kegagalan repository → error.
+     */
     fun toggleRepeatMode() {
-        val nextMode = when (player.repeatMode.value) {
-            RepeatMode.OFF -> RepeatMode.ALL
-            RepeatMode.ALL -> RepeatMode.ONE
-            RepeatMode.ONE -> RepeatMode.OFF
+        try {
+            val nextMode = when (player.repeatMode.value) {
+                RepeatMode.OFF -> RepeatMode.ALL
+                RepeatMode.ALL -> RepeatMode.ONE
+                RepeatMode.ONE -> RepeatMode.OFF
+            }
+            player.setRepeatMode(nextMode)
+        } catch (e: Exception) {
+            _uiState.update { it.copy(error = "Gagal mengubah mode pengulangan. Coba lagi.") }
         }
-        player.setRepeatMode(nextMode)
     }
 
     /**
      * Sleep timer dalam menit; 0 membatalkan timer yang berjalan.
      * Saat timer habis, playback dijeda dan penanda timer dihapus.
+     * B3: kegagalan memasang timer (mis. scheduler ditolak) → error
+     * Indonesia, dan penanda menit TIDAK diubah — sebelum B3 lemparan
+     * dari repository lolos ke pemanggil UI (crash) padahal timer belum
+     * terpasang. Penanda hanya diubah bila pemasangan sukses.
      */
     fun setSleepTimer(minutes: Int) {
-        player.setSleepTimer(minutes) {
-            _uiState.update { it.copy(isPlaying = false, sleepTimerMinutes = null) }
+        try {
+            player.setSleepTimer(minutes) {
+                _uiState.update { it.copy(isPlaying = false, sleepTimerMinutes = null) }
+            }
+        } catch (e: Exception) {
+            _uiState.update { it.copy(error = "Gagal memasang sleep timer. Coba lagi.") }
+            return
         }
         _uiState.update { it.copy(sleepTimerMinutes = minutes.takeIf { it > 0 }) }
     }

@@ -59,6 +59,11 @@ class RoutesTest {
     }
 
     @Test
+    fun `rute settings terdaftar (D6)`() {
+        assertEquals("settings", Routes.SETTINGS)
+    }
+
+    @Test
     fun `rute player membawa songId`() {
         assertEquals("player/abc123", Routes.player("abc123"))
     }
@@ -97,6 +102,14 @@ class RoutesTest {
     }
 
     @Test
+    fun `rute playlist lokal membawa id`() {
+        // B5 (C8): tap playlist di Library menavigasi ke rute ini
+        // (NavGraph: onPlaylistClick -> Routes.localPlaylist(id)).
+        // Sebelumnya tidak ada tes untuk builder rute ini.
+        assertEquals("local-playlist/42", Routes.localPlaylist(42L))
+    }
+
+    @Test
     fun `routeForItem artis album playlist ke rute detail`() {
         assertEquals("artist/UC1", routeForItem(item("artist", "UC1")))
         assertEquals("album/MP1", routeForItem(item("album", "MP1")))
@@ -125,5 +138,10 @@ class RoutesTest {
             "player/song1?coverUrl=${Uri.encode("https://example.com/w120")}",
             route,
         )
+    }
+
+    @Test
+    fun `rute settings D3 terdaftar`() {
+        assertEquals("settings", Routes.SETTINGS)
     }
 }

@@ -88,8 +88,10 @@ class HomeViewModel(private val repository: MusicRepository) : ViewModel() {
             _isFallbackActive.value = repository.isFallbackActive()
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             // Pertahankan nilai terakhir; flag gagal dibaca bukan error UI.
+            // A2: Throwable, bukan Exception — pembacaan flag adalah
+            // panggilan UniFFI yang bisa melempar Error JNA (lihat load()).
         }
     }
 
@@ -148,7 +150,7 @@ class HomeViewModel(private val repository: MusicRepository) : ViewModel() {
                         Result.success(repository.home())
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         Result.failure(e)
                     }
                 }
@@ -184,7 +186,17 @@ class HomeViewModel(private val repository: MusicRepository) : ViewModel() {
             } catch (e: CancellationException) {
                 // Pembatalan coroutine bukan error: jangan diubah jadi Error.
                 throw e
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // A2: Throwable, bukan Exception — repository.home() adalah
+                // panggilan UniFFI/JNA yang bisa melempar Error
+                // (UnsatisfiedLinkError / ExceptionInInitializerError /
+                // NoClassDefFoundError dari binding native yang baru
+                // dimuat saat pertama dipanggil), bukan hanya Exception.
+                // Error seperti itu sebelumnya lolos dari launch →
+                // uncaught di viewModelScope → crash saat Beranda
+                // pertama dimuat. Sekarang jadi state Error + tombol
+                // coba lagi, seperti kegagalan jaringan. CancellationException
+                // tetap dilempar ulang di atas (bukan Error).
                 // Best-effort: lemparan dari pembacaan flag tidak boleh
                 // lolos dari launch (→ crash) saat menangani error load.
                 refreshFallbackFlag()
@@ -209,7 +221,9 @@ class HomeViewModel(private val repository: MusicRepository) : ViewModel() {
             else response.sections.filter { it.items.isNotEmpty() }
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            // A2: Throwable seperti load() — panggilan UniFFI pelengkap
+            // yang melempar Error jangan membunuh load Home.
             emptyList()
         }
     }

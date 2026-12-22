@@ -150,6 +150,17 @@
 # dibuat dan diakses Room lewat refleksi; jangan di-strip/di-rename.
 -keep class com.musictoday.data.local.**_Impl { *; }
 -keep class * extends androidx.room.RoomDatabase { *; }
+# AUDIT A5 2026-12-22 (dex APK v4, run #22 — BUKAN tebakan):
+# tipe anotasi Room (@Database/@Entity/@Dao/@Query/dll.) TIDAK ADA di dex
+# meski §5.0 memuat -keepattributes *Annotation* (sensus anotasi 8.571
+# class: MusicDatabase hanya @MemberClasses+@Metadata). Dinilai AMAN dan
+# TIDAK butuh rule baru: (1) tidak ada kode di dex yang bisa membacanya
+# (tipenya absen dari type_ids; string "androidx.room.Database" bentuk
+# Class.forName juga absen dari string table); (2) runtime Room 2.6.1
+# memakai _Impl hasil KSP (SQL + nama tabel ter-bake), bukan anotasi;
+# (3) satu-satunya Class.forName di sumber aplikasi adalah
+# java.lang.ref.Cleaner di binding UniFFI, terjaga try/catch. Jangan
+# tambah -keep untuk tipe anotasi Room tanpa bukti ada pembaca reflektif.
 # @Query memakai string SQL literal — tidak ada risiko rename di sana,
 # tapi nama kolom berasal dari nama field entitas: sudah ditutup oleh
 # -keep *Entity di atas. Jangan tambah -keep untuk kolom secara terpisah.
@@ -204,16 +215,35 @@
 # MediaSession.Callback kustom (onPlay/onPause/onStop/...) dipanggil
 # framework lewat interface — pertahankan implementasinya.
 -keep class * implements androidx.media3.session.MediaSession$Callback { *; }
-# ExoPlayer default factories (dipakai Builder secara internal):
--keep class androidx.media3.exoplayer.** { *; }
+# C3 (trim ukuran Media3 audio-only, 2026-12-22): TIGA blanket keep
+# Media3 DIHAPUS di sini — `-keep class androidx.media3.exoplayer.**`,
+# `datasource.**`, dan `extractor.**` menahan SEMUA class paket itu di
+# dex (terbukti: APK v4 = 3.276 class Media3, termasuk video renderer,
+# extractor TS/AVI/WAV/FLV, AdsMediaSource, DownloadManager, dan
+# CacheDataSource yang tidak pernah dipakai aplikasi — bukti di
+# docs/ledger-wave/c3.md §2). Selama blanket keep itu ada, R8 TIDAK
+# BISA membuang satu pun class itu walau factory sudah dipersempit
+# (PlaybackService.getEngine: AudioOnlyRenderersFactory +
+# ProgressiveMediaSource.Factory + ExtractorsFactory Mp3/Ogg/Mkv/Mp4),
+# jadi trim T1+T2+T3 B2 bernilai NOL tanpa perubahan ini. Ini koreksi
+# atas klaim B2 §6 ("tidak ada perubahan proguard-rules.pro yang
+# dibutuhkan") — klaim itu salah bila blanket keep masih ada.
+# Yang dipertahankan:
+# - `session.**` + `common.**` di bawah: MediaSession/binder + legacy
+#   compat (MediaSessionCompat dipakai kontrol sistem/Android Auto) —
+#   sebagian besar reachable dari kode aplikasi; blanket di sini menahan
+#   yang di-load framework lewat binder/refleksi.
+# - `MediaSession.Callback` + `PlaybackService` di atas (tidak berubah).
+# - Consumer rules bawaan AAR Media3 tetap berlaku untuk kebutuhan
+#   refleksi internal library (mis. Class.forName extension renderer
+#   yang tidak ada di classpath — ditangani gracefully oleh library).
+# BUKTI YANG MASIH DIBUTUHKAN: APK hasil CI diukur ulang (dex v4 vs
+# pasca-C3): MediaCodecVideoRenderer, TsExtractor, AdsMediaSource,
+# DownloadManager, CacheDataSource harus ABSEN; Mp3/Ogg/Matroska/Mp4
+# Extractor + Id3Decoder harus PRESENT — lalu smoke test perangkat
+# (Opus webm itag 251 + MP3 320 + m4a lokal + notifikasi media).
 -keep class androidx.media3.common.** { *; }
 -keep class androidx.media3.session.** { *; }
--keep class androidx.media3.datasource.** { *; }
--keep class androidx.media3.extractor.** { *; }
-# NOTE: blok Media3 di atas sengaja lebar (package-level) karena
-# ExoPlayer memakai ServiceLoader/refleksi internal untuk renderers dan
-# extractors. Bila APK masih di atas target setelah split ABI, persempit
-# blok ini berdasarkan usage.txt — jangan persempit sebelum ada bukti.
 
 # ---------------------------------------------------------------------
 # 5.5  OkHttp / Okio (R13) — unduhan DownloadWorker.
@@ -274,6 +304,23 @@
 # 50923301151). -dontwarn ini hanya untuk satu class ini — error R8
 # lain tetap terlihat dan harus diperbaiki.
 -dontwarn coil3.PlatformContext
+# AUDIT A5 2026-12-22 (dex APK v4, run #22 — BUKTI, bukan tebakan):
+# (a) VERIFIKASI ServiceLoader LENGKAP: file
+# META-INF/services/coil3.util.FetcherServiceLoaderTarget ada di APK dan
+# menunjuk ke OkHttpNetworkFetcherServiceLoaderTarget, class-nya ada di
+# dex dengan factory()/priority()/type() utuh; fasad OkHttpNetworkFetcher
+# (seluruh overload factory) + ConnectivityChecker (ONLINE/isOnline)
+# juga ada. Pertanyaan §5.6 lama ("audit dex APK R8 berikutnya WAJIB
+# memastikan target masih ada") TERJAWAB untuk v4: masih ada.
+# (b) PHANTOM BERTAHAN: referensi coil3.PlatformContext TIDAK hilang dari
+# dex — -dontwarn hanya membungkam error build. Pindai seluruh proto_ids:
+# tepat 2 method merujuknya, keduanya di jalur muat gambar saja
+# (ConnectivityCheckerKt::ConnectivityChecker dan
+# OkHttpNetworkFetcherFactory$9::invoke). Bukan penyebab crash launch
+# (laporan Malik 20:37 WIB); dampak runtime-nya (gambar remote tampil
+# atau gagal lagi seperti v3) BELUM TERBUKTI — butuh uji di perangkat.
+# Tidak ada -keep yang bisa memperbaiki phantom typealias; jangan tambah
+# aturan untuknya tanpa bukti.
 
 # ---------------------------------------------------------------------
 # 5.7  Compose / Navigation / ViewModel (R15).

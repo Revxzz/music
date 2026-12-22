@@ -21,8 +21,11 @@ pub const USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 13; Pixel 7) \
 pub const CACHE_TTL_SECS: u64 = 3600;
 
 /// Ruling M7 (2026-12-20 22:56 WIB, LEDGER.md): `search()` IS cached,
-/// with a SHORT TTL of 300 seconds, keyed per query+filter
-/// (`search:<query>:<filter>`). A missing filter is keyed as `none`,
+/// with a SHORT TTL of 300 seconds, keyed per query+filter.
+/// The key is length-prefixed (`search:<len(query)>:<query>:<filter>`)
+/// so it is injective: RUST3 C2 showed the plain `search:<query>:
+/// <filter>` form let ("a:b", filter "c") and ("a", filter "b:c")
+/// build the IDENTICAL key string. A missing filter is keyed as `none`,
 /// so `None` and `Some("songs")` never share an entry.
 pub const SEARCH_TTL_SECS: u64 = 300;
 
@@ -68,17 +71,31 @@ pub struct YtapiClient {
     /// dibaca UI untuk penanda "mode cadangan". F5: di-reset ke false
     /// pada tiap request ytapi (primer) yang sukses, jadi banner hanya
     /// mencerminkan request terakhir, bukan "pernah fallback sekali".
+    /// M1 (RUST3, 2026-12-22): cache hit atas data ytapi juga me-reset
+    /// flag — flag mencerminkan ASAL data terakhir yang ditampilkan
+    /// (ytapi, lewat jaringan atau cache segar), bukan "request jaringan
+    /// terakhir". Tanpa ini banner "mode cadangan" tetap menyala padahal
+    /// layar menampilkan data ytapi dari cache.
     fallback_active: AtomicBool,
 }
 
 /// Error ytapi yang layak mencoba jalur Lokal: jaringan mati, atau
-/// server/proxy menolak (Cloudflare 403, 5xx). Error lain (400, 404,
-/// 429 rate-limit, JSON rusak) dikembalikan apa adanya — fallback tidak
-/// akan memperbaikinya.
+/// server/proxy menolak (Cloudflare 403, 5xx). F4: `success: false`
+/// pada HTTP 200 juga layak — proxy menjawab 200 tapi badannya
+/// menyatakan gagal (`ApiError.success_false`, hanya disetel oleh
+/// `check_success` di `models.rs`), jadi upstream primer yang
+/// bermasalah dan jalur berikutnya patut dicoba. Error lain (400, 404,
+/// 429 rate-limit, JSON rusak, missing-key, deadline) dikembalikan
+/// apa adanya — fallback tidak akan memperbaikinya. Pembedanya adalah
+/// status HTTP, bukan isi envelope: HTTP 400 dengan body
+/// `success:false` yang sama tetap TIDAK fallback (dikunci
+/// `no_fallback_on_400` di `fallback_domain.rs`), karena di sana
+/// server menolak request-nya secara eksplisit.
 fn fallback_eligible(e: &Error) -> bool {
     match e {
         Error::Network(_) => true,
         Error::Http(status) => *status == 403 || (500..=599).contains(status),
+        Error::Api(api_err) => api_err.success_false,
         _ => false,
     }
 }
@@ -87,6 +104,7 @@ fn fallback_err(primary: Error, local_err: Error) -> Error {
     Error::Api(ApiError {
         message: format!("ytapi tidak tersedia ({primary}); jalur Lokal juga gagal: {local_err}"),
         status: 0,
+        success_false: false,
     })
 }
 
@@ -157,8 +175,11 @@ impl YtapiClient {
 
     /// F5: tiap request ytapi (primer) yang sukses mengembalikan flag
     /// ke false — banner "mode cadangan" hanya mencerminkan request
-    /// terakhir, dan hilang sendiri begitu ytapi pulih.
-    fn clear_fallback(&self) {
+    /// terakhir, dan hilang sendiri begitu ytapi pulih. M1 (RUST3):
+    /// cache hit atas data ytapi juga memanggil ini (lihat
+    /// `get_cached_parsed`). M3 (RUST3): reset manual dari luar lewat
+    /// `MusicToday::clear_fallback` (bridge.rs) juga memakai ini.
+    pub fn clear_fallback(&self) {
         self.fallback_active.store(false, Ordering::Relaxed);
     }
 
@@ -195,6 +216,7 @@ impl YtapiClient {
                 deadline.as_secs()
             ),
             status: 0,
+            success_false: false,
         })
     }
 
@@ -301,6 +323,17 @@ impl YtapiClient {
                     retry_after_secs: retry_after,
                 });
             }
+            // C1 (RUST3, 2026-12-22): 403/5xx must stay
+            // fallback-eligible even when the error body is JSON —
+            // check the status BEFORE trying `ApiError`, because any
+            // JSON object parses as `ApiError` (both fields
+            // `#[serde(default)]`), and `Error::Api` is not
+            // fallback-eligible, so a JSON 500 used to never reach
+            // the Local path. 400/404 with a JSON body still become
+            // `Error::Api` below and stay ineligible, as designed.
+            if status.as_u16() == 403 || status.is_server_error() {
+                return Err(Error::Http(status.as_u16()));
+            }
             if let Ok(err) = serde_json::from_str::<ApiError>(&text) {
                 return Err(Error::Api(err));
             }
@@ -341,7 +374,17 @@ impl YtapiClient {
         if let Some(cache) = &self.cache {
             if let Some(body) = cache.get(key, ttl_secs) {
                 match parse(&body) {
-                    Ok(parsed) => return Ok(parsed),
+                    Ok(parsed) => {
+                        // M1 (RUST3): entri cache adalah data ytapi,
+                        // bukan data Lokal — menyajikannya sambil flag
+                        // fallback menyala berarti banner "mode cadangan"
+                        // berbohong tentang asal data yang ditampilkan.
+                        // Cache hit di sini setara sukses primer (F5):
+                        // reset flag, seperti sukses jaringan apa pun
+                        // (lihat `clear_fallback` di `get_json_deadline`).
+                        self.clear_fallback();
+                        return Ok(parsed);
+                    }
                     // Entri racun: hapus lalu jatuh ke jaringan di bawah.
                     Err(_) => cache.invalidate(key),
                 }
@@ -394,13 +437,14 @@ impl YtapiClient {
     }
 
     /// Ruling M7: cached with TTL [`SEARCH_TTL_SECS`] (300s), keyed per
-    /// query+filter (`search:<query>:<filter>`).
+    /// query+filter — length-prefixed (see the M7 comment above), so
+    /// the separator can never make two requests share one key.
     pub fn search(&self, q: &str, filter: Option<&str>) -> Result<SearchResponse> {
         let mut query = vec![("q", q)];
         if let Some(f) = filter {
             query.push(("filter", f));
         }
-        let key = format!("search:{}:{}", q, filter.unwrap_or("none"));
+        let key = format!("search:{}:{}:{}", q.len(), q, filter.unwrap_or("none"));
         match self.get_cached_parsed(
             &key,
             "/api/music/search",
@@ -510,11 +554,15 @@ impl YtapiClient {
     /// `GET /api/music/mood?params=...&browseId=...` — playlists for one
     /// mood. `params` comes from a [`Mood`]; `browse_id` defaults to
     /// `FEmusic_moods_and_genres_category` (the value in every moods entry).
-    /// Cached per params.
+    /// Cached per params AND browse_id — RUST3 M7: the old key
+    /// (`mood:{params}`) dropped `browse_id`, so two moods with the
+    /// same params but different browseIds shared one entry. The key
+    /// is length-prefixed like `search` so the separator can never
+    /// make two requests share one key.
     pub fn mood(&self, params: &str, browse_id: Option<&str>) -> Result<HomeResponse> {
         let browse_id = browse_id.unwrap_or("FEmusic_moods_and_genres_category");
         self.get_cached_parsed(
-            &format!("mood:{params}"),
+            &format!("mood:{}:{}:{}", params.len(), params, browse_id),
             "/api/music/mood",
             &[("params", params), ("browseId", browse_id)],
             CACHE_TTL_SECS,

@@ -29,11 +29,29 @@ fn bridge_fallback_active_false_before_any_request() {
     assert!(!core.fallback_active());
 }
 
+/// M3 (RUST3): `MusicToday::clear_fallback()` terekspos dan bisa
+/// dipanggil dari Kotlin — di sini hanya dibuktikan keterpanggilannya
+/// pada client baru (flag sudah false). Perilaku reset setelah
+/// fallback dibuktikan di level `YtapiClient`
+/// (`fallback_flag_manual_clear_via_client`, tests/fallback_flag.rs),
+/// karena `MusicToday` meng-hardcode base URL ytapi produksi sehingga
+/// fallback tidak bisa dipicu offline.
+#[test]
+fn bridge_clear_fallback_is_callable_and_keeps_flag_false() {
+    let core = MusicToday::new().expect("client construction must succeed");
+    core.clear_fallback();
+    assert!(!core.fallback_active());
+    // Idempotent: aman dipanggil berulang.
+    core.clear_fallback();
+    assert!(!core.fallback_active());
+}
+
 #[test]
 fn bridge_error_maps_api_error_message() {
     let err = Error::Api(musictoday_core::models::ApiError {
         message: "invalid video id or url".to_string(),
         status: 400,
+        success_false: false,
     });
     let bridge: BridgeError = err.into();
     assert!(format!("{bridge}").contains("invalid video id"));

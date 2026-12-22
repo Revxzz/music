@@ -1,5 +1,6 @@
 package com.musictoday.ui.detail
 
+import com.musictoday.data.smallThumbnail
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -127,5 +128,35 @@ class ArtistScreenTest {
     @Test
     fun formatDurationSeconds_null_strip() {
         assertEquals("-", formatDurationSeconds(null))
+    }
+
+    // ------------------------------------------------------------------
+    // B6: MusicItem.smallThumbnail() (paket data — dipakai toQueueTrack
+    // dan NavGraph saat tap lagu dari detail) juga mengabaikan URL
+    // kosong. Bila cover kosong lolos, tap lagu membawa coverUrl "" ke
+    // rute player. Verifikasi wiring: ekstensi daftar di atas sudah
+    // dites, tapi ekstensi MusicItem ini belum pernah dites.
+    // ------------------------------------------------------------------
+
+    @Test
+    fun itemSmallThumbnail_urlKosongDiabaikan_validKecilDipilih() {
+        val withThumbs = item(null).copy(
+            thumbnails = listOf(
+                Thumbnail(url = "", width = 60u, height = 60u),
+                Thumbnail(url = "https://example.com/w120", width = 120u, height = 120u),
+            ),
+        )
+        assertEquals("https://example.com/w120", withThumbs.smallThumbnail()?.url)
+    }
+
+    @Test
+    fun itemSmallThumbnail_semuaUrlKosong_null() {
+        val withThumbs = item(null).copy(
+            thumbnails = listOf(
+                Thumbnail(url = "", width = 60u, height = 60u),
+                Thumbnail(url = "   ", width = 120u, height = 120u),
+            ),
+        )
+        assertNull(withThumbs.smallThumbnail())
     }
 }

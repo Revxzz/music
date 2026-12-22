@@ -370,6 +370,18 @@ pub struct ApiError {
     pub message: String,
     #[serde(default)]
     pub status: u16,
+    /// F4: true hanya bila error ini berasal dari envelope
+    /// `{"success": false, ...}` pada HTTP 200 (`check_success`).
+    /// Kegagalan lunak primer seperti ini layak fallback ke jalur
+    /// berikutnya (API sendiri / Lokal): proxy menjawab 200 tapi
+    /// badannya menyatakan gagal, jadi upstream-nya yang bermasalah,
+    /// bukan request-nya. `false` untuk semua sumber lain — error
+    /// HTTP non-200 yang di-deserialisasi dari body (400/429),
+    /// missing-key, S-05, deadline, body-limit — sehingga aturan
+    /// lama tetap berlaku: 400/429 tidak fallback.
+    /// `#[serde(default)]`: field ini tidak ada di JSON server.
+    #[serde(default)]
+    pub success_false: bool,
 }
 
 #[derive(Debug)]
@@ -452,6 +464,7 @@ fn require_https_url(url: &str, field: &str) -> Result<()> {
         Err(Error::Api(ApiError {
             message: format!("{field} bukan https (ditolak S-05): {shown}"),
             status: 0,
+            success_false: false,
         }))
     }
 }
@@ -468,7 +481,11 @@ pub(crate) fn check_success(v: &serde_json::Value) -> Result<()> {
             .unwrap_or("API returned success:false")
             .to_string();
         let status = v.get("status").and_then(|s| s.as_u64()).unwrap_or(0) as u16;
-        return Err(Error::Api(ApiError { message, status }));
+        return Err(Error::Api(ApiError {
+            message,
+            status,
+            success_false: true,
+        }));
     }
     Ok(())
 }
@@ -480,6 +497,7 @@ fn envelope<T: for<'de> Deserialize<'de>>(json: &str, key: &str) -> Result<T> {
         Error::Api(ApiError {
             message: format!("missing key '{key}' in response"),
             status: 0,
+            success_false: false,
         })
     })?;
     Ok(serde_json::from_value(inner.clone())?)
@@ -515,6 +533,7 @@ pub fn parse_audio(json: &str) -> Result<SongStream> {
         return Err(Error::Api(ApiError {
             message: "audio response has an empty best.url".to_string(),
             status: 0,
+            success_false: false,
         }));
     }
     require_https_url(&stream.best.url, "audio best.url")?;
@@ -615,6 +634,7 @@ pub fn parse_download(json: &str) -> Result<DownloadInfo> {
         Error::Api(ApiError {
             message: "download response has no available formats".to_string(),
             status: 0,
+            success_false: false,
         })
     })?;
     Ok(DownloadInfo {

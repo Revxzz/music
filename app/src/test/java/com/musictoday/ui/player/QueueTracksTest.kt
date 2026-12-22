@@ -99,7 +99,48 @@ class QueueTracksTest {
     }
 
     @Test
+    fun toQueueTrackUrlGambarKosongCoverNull() {
+        // B6: thumbnail yang ada tapi URL-nya kosong tidak boleh jadi
+        // coverUrl "" — tap lagu dari detail akan membawa coverUrl
+        // kosong ke rute player. smallThumbnail() (paket data) sudah
+        // menyaring URL kosong; tes ini mengunci wiring-nya lewat
+        // toQueueTrack.
+        val withBlankThumbs = item("song", "s1").copy(
+            thumbnails = listOf(Thumbnail(url = "", width = 60u, height = 60u)),
+        )
+        assertEquals(null, withBlankThumbs.toQueueTrack().coverUrl)
+    }
+
+    @Test
     fun songQueueTracksDaftarKosongTetapKosong() {
         assertTrue(songQueueTracks(emptyList()).isEmpty())
+    }
+
+    @Test
+    fun toSongMemetakanIdJudulArtisDurasiDanCover() {
+        val song = item(
+            "song",
+            "s1",
+            title = "Negoro Angin",
+            artists = listOf(ArtistRef("Denny Caknan", null)),
+            durationSeconds = 313uL,
+            thumbnails = listOf(
+                Thumbnail(url = "https://example.com/w120", width = 120U, height = 120U),
+            ),
+        ).toQueueTrack().toSong()
+
+        assertEquals("s1", song.id)
+        assertEquals("Negoro Angin", song.title)
+        assertEquals("Denny Caknan", song.artistName)
+        assertEquals(313, song.durationSeconds)
+        assertEquals("https://example.com/w120", song.thumbnailUrl)
+    }
+
+    @Test
+    fun toSongTanpaDurasiDanCoverPakaiDefault() {
+        val song = item("song", "s1", durationSeconds = null).toQueueTrack().toSong()
+
+        assertEquals(0, song.durationSeconds)
+        assertEquals(null, song.thumbnailUrl)
     }
 }

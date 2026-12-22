@@ -132,7 +132,10 @@ class SearchViewModel(
      * hasil terbaru". Di sini pencarian lama selalu dibatalkan dulu
      * (single-flight); pembatalan bukan error (diteruskan ulang oleh
      * search(), dan guard ensureActive menahan hasil dari repository
-     * yang tidak kooperatif terhadap pembatalan).
+     * yang tidak kooperatif terhadap pembatalan). Guard yang sama
+     * berlaku untuk kegagalan: Error dari pencarian basi yang
+     * repository-nya mengabaikan pembatalan dibuang, bukan menimpa
+     * state terbaru (B2).
      */
     private var searchJob: Job? = null
 
@@ -159,9 +162,22 @@ class SearchViewModel(
                 }
         } catch (e: CancellationException) {
             // Pembatalan oleh collectLatest bukan error: lempar ulang
-            // supaya tidak tertelan catch Exception dan menjadi Error.
+            // supaya tidak tertelan catch Throwable dan menjadi Error.
             throw e
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            // B2: tangkap Throwable, bukan hanya Exception — repository
+            // nyata turun ke jembatan UniFFI/JNI, dan kegagalan
+            // level-Java di sana (mis. UnsatisfiedLinkError bila .so
+            // gagal dimuat) adalah Error, bukan Exception; tanpa ini ia
+            // lolos dari viewModelScope dan crash aplikasi (celah yang
+            // sama dengan yang ditutup B1 di HomeViewModel).
+            // Guard hasil basi (error): bila pencarian ini sudah
+            // dibatalkan (pencarian baru sedang/sudah jalan, atau query
+            // sudah dihapus), jangan publikasikan Error-nya — state
+            // terbaru tidak boleh ditimpa kegagalan pencarian basi.
+            // ensureActive() melempar CancellationException bila sudah
+            // dibatalkan, yang diteruskan sebagai pembatalan, bukan Error.
+            currentCoroutineContext().ensureActive()
             _uiState.value = SearchUiState.Error(
                 "Pencarian gagal. Periksa koneksi internet, lalu coba lagi.",
             )

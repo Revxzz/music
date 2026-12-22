@@ -88,6 +88,19 @@ class ArtistViewModel(
                 _uiState.value = ArtistUiState.Error(
                     "Gagal memuat artis: ${e.message ?: "kesalahan tidak diketahui"}",
                 )
+            } catch (e: LinkageError) {
+                // B6: kegagalan jembatan native (UnsatisfiedLinkError bila
+                // .so/simbol native hilang, NoClassDefFoundError bila kelas
+                // binding UniFFI hilang) adalah Error, bukan Exception —
+                // catch Exception di atas tidak menangkapnya, coroutine
+                // mati tak tertangkap dan aplikasi crash (crash v4 bukan
+                // hanya jalur native-load). Perlakukan seperti kegagalan
+                // muat lain: state Error yang ramah, bukan crash. Error
+                // fatal JVM lain (mis. OutOfMemoryError) sengaja tidak
+                // ditangkap.
+                _uiState.value = ArtistUiState.Error(
+                    "Gagal memuat artis: ${e.message ?: "kesalahan tidak diketahui"}",
+                )
             }
         }
     }

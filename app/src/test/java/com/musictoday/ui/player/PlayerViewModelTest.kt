@@ -141,8 +141,17 @@ class PlayerViewModelTest {
         var stopCalls = 0
         /** Posisi playback (ms) yang dilaporkan — atur untuk simulasi lagu selesai (Fix Pass 3). */
         var positionMsValue: Long = 0L
+        /** D4: durasi yang dilaporkan player (0 = tidak diketahui). */
+        var durationMsValue: Long = 0L
+        /** D4: posisi yang diminta seekTo, sesuai urutan panggilan. */
+        val seekCalls = mutableListOf<Long>()
         /** Bila diisi, play() melempar ini (simulasi PlayerRepository.play() gagal). */
         var throwOnPlay: Throwable? = null
+        /** B3: bila diisi, pause()/stop() melempar ini. */
+        var throwOnPause: Throwable? = null
+        var throwOnStop: Throwable? = null
+        /** D4: bila diisi, seekTo() melempar ini (simulasi seek gagal). */
+        var throwOnSeek: Throwable? = null
 
         override fun setMediaUrl(url: String) {
             urls.add(url)
@@ -154,15 +163,27 @@ class PlayerViewModelTest {
         }
 
         override fun pause() {
+            throwOnPause?.let { throw it }
             pauseCalls++
         }
 
         override fun stop() {
+            throwOnStop?.let { throw it }
             stopCalls++
         }
 
         /** Fix Pass 3: posisi ExoPlayer yang dicuplik pengamat fallback. */
         override fun positionMs(): Long = positionMsValue
+
+        /** D4: durasi ExoPlayer untuk progress bar. */
+        override fun durationMs(): Long = durationMsValue
+
+        /** D4: seek — dicatat dan diterapkan ke posisi, seperti ExoPlayer. */
+        override fun seekTo(positionMs: Long) {
+            throwOnSeek?.let { throw it }
+            seekCalls.add(positionMs)
+            positionMsValue = positionMs
+        }
     }
 
     private class FakeScheduler : SleepTimerScheduler {
@@ -185,7 +206,13 @@ class PlayerViewModelTest {
         }
     }
 
-    private fun songStream(id: String, title: String, author: String) = SongStream(
+    /** B3: scheduler yang selalu menolak penjadwalan (simulasi executor mati). */
+    private class ThrowingScheduler : SleepTimerScheduler {
+        override fun schedule(delayMillis: Long, action: () -> Unit): SleepTimerHandle =
+            throw RuntimeException("scheduler mati")
+    }
+
+    private fun songStream(id: String, title: String, author: String, streamUrl: String? = null) = SongStream(
         id = id,
         title = title,
         author = author,
@@ -196,7 +223,7 @@ class PlayerViewModelTest {
         best = AudioFormat(
             itag = 251u,
             mimeType = "audio/webm; codecs=\"opus\"",
-            url = "https://example.com/stream-$id",
+            url = streamUrl ?: "https://example.com/stream-$id",
             bitrate = 152514uL,
             quality = "tiny",
         ),
@@ -364,6 +391,122 @@ class PlayerViewModelTest {
         assertNotNull(state.error)
         assertTrue(state.error!!.contains("Gagal", ignoreCase = true))
         assertEquals("", state.title)
+    }
+
+    // ---- B6: jalur tap lagu dari layar detail (L4 wiring) ----
+    // NavGraph destinasi player membangun PlayerViewModel dengan
+    // autoplay = true + initialQueue dari daftar yang ditap
+    // (pendingQueue.take()). Tes di bawah memakai konstruksi yang sama
+    // persis, lalu membuktikan: (1) pengambilan audio benar-benar
+    // terjadi saat runtime (calls tercatat di fake), (2) kegagalannya
+    // sampai ke state Error — bukan crash, bukan layar loading abadi.
+    // Metadata lagu datang dari antrean (N9), jadi load() tidak
+    // memanggil audio() untuk metadata; kegagalan muncul di play().
+
+    @Test
+    fun tapDariDetail_audioGagal_errorBukanCrash() = runVmTest {
+        val repo = threeSongRepo()
+        val player = FakePlayer()
+        val audioSource = FailingAudioSource(
+            streamById = mapOf("song-1" to streamInfo("song-1")),
+            errorById = mapOf("song-1" to IOException("jaringan mati")),
+        )
+        val playerRepo = PlayerRepository(
+            audioSource,
+            player,
+            FakeScheduler(),
+            retryDelayMillis = 0, // fetchAudio retry IOException tanpa sleep
+        )
+
+        val vm = newViewModel(
+            repo,
+            playerRepo,
+            autoplay = true,
+            initialQueue = threeSongTracks(),
+        )
+        runCurrent()
+
+        // Metadata dari antrean: audio() metadata tidak dipanggil...
+        assertTrue(repo.audioCalls.isEmpty())
+        // ...tapi pengambilan audio untuk diputar benar-benar dicoba
+        // (IOException di-retry sekali oleh fetchAudio).
+        assertEquals(listOf("song-1", "song-1"), audioSource.calls)
+        assertEquals(0, player.playCalls)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoading)
+        assertFalse(state.isPlaying)
+        assertNotNull(state.error)
+        assertTrue(state.error!!.contains("Gagal", ignoreCase = true))
+        // Metadata antrean tetap tampil meski audio gagal.
+        assertEquals("Lagu Satu", state.title)
+    }
+
+    @Test
+    fun tapDariDetail_audioLinkageError_errorBukanCrash() = runVmTest {
+        // B6: kegagalan jembatan native dari AudioSource.getAudio adalah
+        // Error, bukan Exception — playGuarded (Exception saja) tidak
+        // menangkapnya; tanpa catch LinkageError di playNowAsync,
+        // tap lagu dari detail crash. Tes ini gagal sebelum perbaikan B6.
+        val repo = threeSongRepo()
+        val player = FakePlayer()
+        val audioSource = FailingAudioSource(
+            errorById = mapOf(
+                "song-1" to UnsatisfiedLinkError("dlopen failed: libmusictoday_core.so"),
+            ),
+        )
+        val playerRepo = PlayerRepository(
+            audioSource,
+            player,
+            FakeScheduler(),
+            retryDelayMillis = 0,
+        )
+
+        val vm = newViewModel(
+            repo,
+            playerRepo,
+            autoplay = true,
+            initialQueue = threeSongTracks(),
+        )
+        runCurrent()
+
+        assertTrue(repo.audioCalls.isEmpty())
+        // LinkageError tidak di-retry fetchAudio (hanya IOException).
+        assertEquals(listOf("song-1"), audioSource.calls)
+        assertEquals(0, player.playCalls)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoading)
+        assertFalse(state.isPlaying)
+        assertNotNull(state.error)
+        assertTrue(state.error!!.contains("Gagal", ignoreCase = true))
+        assertEquals("Lagu Satu", state.title)
+    }
+
+    @Test
+    fun tapDariDetail_tanpaAntrean_audioLinkageError_errorBukanCrash() = runVmTest {
+        // B6: tanpa antrean awal, load() memanggil repository.audio(id)
+        // untuk metadata — LinkageError dari bridge harus jadi Error,
+        // bukan crash. Tes ini gagal sebelum catch LinkageError di load().
+        val repo = FakeMusicRepository(
+            audioError = UnsatisfiedLinkError("dlopen failed: libmusictoday_core.so"),
+        )
+        val playerRepo = PlayerRepository(
+            FakeAudioSource(streamInfo("song-1")),
+            FakePlayer(),
+            FakeScheduler(),
+        )
+
+        val vm = newViewModel(repo, playerRepo, autoplay = true)
+        runCurrent()
+
+        assertEquals(listOf("song-1"), repo.audioCalls)
+
+        val state = vm.uiState.value
+        assertFalse(state.isLoading)
+        assertFalse(state.isPlaying)
+        assertNotNull(state.error)
+        assertTrue(state.error!!.contains("Gagal", ignoreCase = true))
     }
 
     @Test
@@ -1200,6 +1343,184 @@ class PlayerViewModelTest {
         assertTrue(vm.uiState.value.isPlaying)
     }
 
+    // ---- D4: progress bar + seek + antrean ----
+    // BELUM TERVERIFIKASI: Gradle tidak bisa dijalankan di VM ini (blocker
+    // approval, Malik belum memutuskan). Tes ditulis, belum terbukti lolos.
+
+    @Test
+    fun progressBar_mengikutiPosisiExoPlayer() = runVmTest {
+        // Pengamat posisi menulis positionMs/durationMs ke state tiap
+        // 500 ms — progress bar layar membaca state ini.
+        val player = FakePlayer()
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val (vm, dispatcher) = newViewModelWithDispatcher(threeSongRepo(), playerRepo)
+
+        vm.playQueue(threeSongTracks())
+        assertEquals(0L, vm.uiState.value.positionMs)
+        assertEquals(2_000L, vm.uiState.value.durationMs) // metadata lagu Satu (2 dtk)
+
+        player.positionMsValue = 1_500
+        dispatcher.scheduler.advanceTimeBy(500)
+        dispatcher.scheduler.runCurrent()
+
+        assertEquals(1_500L, vm.uiState.value.positionMs)
+        assertEquals(2_000L, vm.uiState.value.durationMs)
+        assertEquals("Lagu Satu", vm.uiState.value.title) // belum habis: tidak maju
+    }
+
+    @Test
+    fun progressBar_tetapBerjalanBilaFlowEndedDipasok() = runVmTest {
+        // Jalur produksi (MainActivity me-wiring STATE_ENDED): pengamat
+        // tetap memutakhirkan progress, tapi TIDAK memajukan lagu —
+        // hanya emit Flow yang memajukan (D4 tidak boleh merusak ini).
+        val ended = endedFlow()
+        val player = FakePlayer()
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val (vm, dispatcher) = newViewModelWithDispatcher(
+            threeSongRepo(), playerRepo, playbackEnded = ended,
+        )
+
+        vm.playQueue(threeSongTracks())
+        player.positionMsValue = 1_000
+        dispatcher.scheduler.advanceTimeBy(500)
+        dispatcher.scheduler.runCurrent()
+
+        assertEquals(1_000L, vm.uiState.value.positionMs)
+        assertEquals("Lagu Satu", vm.uiState.value.title)
+    }
+
+    @Test
+    fun progressBar_memakaiDurasiPlayerBilaDiketahui() = runVmTest {
+        // Durasi ExoPlayer mengalahkan metadata bila keduanya ada.
+        val player = FakePlayer().apply { durationMsValue = 313_000L }
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val (vm, dispatcher) = newViewModelWithDispatcher(threeSongRepo(), playerRepo)
+
+        vm.playQueue(threeSongTracks())
+        dispatcher.scheduler.advanceTimeBy(500)
+        dispatcher.scheduler.runCurrent()
+
+        assertEquals(313_000L, vm.uiState.value.durationMs)
+    }
+
+    @Test
+    fun seek_melompatKePosisiDanMemanggilPlayerSeekTo() = runVmTest {
+        val player = FakePlayer()
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val vm = newViewModel(threeSongRepo(), playerRepo)
+
+        vm.playQueue(threeSongTracks())
+        vm.seekTo(1_000)
+
+        assertEquals(listOf(1_000L), player.seekCalls)
+        assertEquals(1_000L, vm.uiState.value.positionMs)
+        assertTrue(vm.uiState.value.isPlaying) // seek tidak mengubah status putar
+    }
+
+    @Test
+    fun seek_dijepitKeDurasiLagu() = runVmTest {
+        val player = FakePlayer()
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val vm = newViewModel(threeSongRepo(), playerRepo)
+
+        vm.playQueue(threeSongTracks())
+        vm.seekTo(99_000)
+
+        assertEquals(listOf(2_000L), player.seekCalls)
+        assertEquals(2_000L, vm.uiState.value.positionMs)
+    }
+
+    @Test
+    fun seekPreview_mengubahPosisiTampilanTanpaMemanggilPlayer() = runVmTest {
+        // Geser slider: state ikut jari, ExoPlayer baru disentuh saat
+        // jari dilepas (seekTo) — satu panggilan seek, bukan tiap tick.
+        val player = FakePlayer()
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val vm = newViewModel(threeSongRepo(), playerRepo)
+
+        vm.playQueue(threeSongTracks())
+        vm.seekPreview(800)
+        vm.seekPreview(1_200)
+
+        assertEquals(1_200L, vm.uiState.value.positionMs)
+        assertTrue(player.seekCalls.isEmpty())
+
+        vm.seekTo(1_200)
+
+        assertEquals(listOf(1_200L), player.seekCalls)
+    }
+
+    @Test
+    fun seekGagal_menampilkanPesanErrorBukanCrash() = runVmTest {
+        val player = FakePlayer().apply {
+            throwOnSeek = IllegalStateException("seek gagal")
+        }
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val vm = newViewModel(threeSongRepo(), playerRepo)
+
+        vm.playQueue(threeSongTracks())
+        vm.seekTo(1_000)
+
+        assertNotNull(vm.uiState.value.error)
+        assertTrue(vm.uiState.value.isPlaying) // lagu tetap jalan
+    }
+
+    @Test
+    fun antrean_ditampilkanDalamUrutanPutarDenganLaguSaatIni() = runVmTest {
+        val playerRepo = PlayerRepository(MapAudioSource(), FakePlayer(), FakeScheduler())
+        val vm = newViewModel(threeSongRepo(), playerRepo)
+
+        vm.playQueue(threeSongTracks())
+
+        val state = vm.uiState.value
+        assertEquals(listOf("song-1", "song-2", "song-3"), state.queue.map { it.id })
+        assertEquals(0, state.queueCurrentIndex)
+        assertEquals("Lagu Satu", state.queue[0].title)
+        assertEquals("Lagu Tiga", state.queue[2].title)
+    }
+
+    @Test
+    fun tapAntrean_pindahKeLaguYangDitap() = runVmTest {
+        val player = FakePlayer()
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val vm = newViewModel(threeSongRepo(), playerRepo)
+
+        vm.playQueue(threeSongTracks())
+        vm.playQueueTrack("song-3")
+
+        assertEquals("song-3", vm.uiState.value.songId)
+        assertEquals("Lagu Tiga", vm.uiState.value.title)
+        assertEquals(2, vm.uiState.value.queueCurrentIndex)
+        assertTrue(vm.uiState.value.isPlaying)
+    }
+
+    @Test
+    fun tapAntrean_laguSaatIniTidakMemutarUlang() = runVmTest {
+        val player = FakePlayer()
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val vm = newViewModel(threeSongRepo(), playerRepo)
+
+        vm.playQueue(threeSongTracks())
+        val callsBefore = player.playCalls
+        vm.playQueueTrack("song-1")
+
+        assertEquals(callsBefore, player.playCalls)
+        assertEquals("Lagu Satu", vm.uiState.value.title)
+    }
+
+    @Test
+    fun tapAntrean_idDiLuarAntreanDiabaikan() = runVmTest {
+        val player = FakePlayer()
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val vm = newViewModel(threeSongRepo(), playerRepo)
+
+        vm.playQueue(threeSongTracks())
+        vm.playQueueTrack("song-tidak-ada")
+
+        assertEquals("Lagu Satu", vm.uiState.value.title)
+        assertEquals("song-1", vm.uiState.value.songId)
+    }
+
     // ---- N9: satu pemutaran = satu audio() ----
 
     @Test
@@ -1417,5 +1738,156 @@ class PlayerViewModelTest {
         // Prefetch (gagal) + load (gagal) = 2x repository.audio — jalur
         // fallback lama; yang dijamin di sini hanya lagu tetap jalan.
         assertEquals(listOf("song-2", "song-2"), repo.audioCalls)
+    }
+
+    // ---- B3: hardening modul PLAYER — tiap kegagalan engine → Error, bukan crash ----
+    // L4: tiap tes memicu kegagalan lewat fake lalu membuktikan state
+    // error Indonesia tampil di uiState (jalur yang benar-benar dipakai
+    // runtime), tanpa mengubah perilaku sukses (tes lama di atas tetap
+    // berlaku apa adanya).
+
+    @Test
+    fun nextBerargumenStopGagalMenampilkanErrorDanIsPlayingJadiFalse() = runVmTest {
+        // next(id) menghentikan lagu lama dulu: bila stop() engine
+        // melempar, lagu berikut tidak diputar, error Indonesia tampil,
+        // isPlaying false (audio sudah coba dihentikan).
+        val player = FakePlayer()
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val vm = newViewModel(threeSongRepo(), playerRepo)
+
+        vm.togglePlayPause()
+        assertTrue(vm.uiState.value.isPlaying)
+        player.throwOnStop = RuntimeException("engine mati")
+
+        vm.next("song-2")
+
+        val state = vm.uiState.value
+        assertNotNull(state.error)
+        assertTrue(state.error!!.contains("Gagal", ignoreCase = true))
+        assertFalse(state.isPlaying)
+        assertEquals("Lagu Satu", state.title) // judul lama dipertahankan
+        assertEquals(1, player.playCalls) // lagu berikut tidak jadi diputar
+    }
+
+    @Test
+    fun previousBerargumenStopGagalMenampilkanErrorDanIsPlayingJadiFalse() = runVmTest {
+        // previous(id) memakai jalur next(id) yang sama (nextInternal) —
+        // kegagalan stop harus berujung error yang sama, bukan crash.
+        val repo = FakeMusicRepository(
+            audioById = mapOf(
+                "song-1" to songStream("song-1", "Lagu Satu", "Artis A"),
+                "song-0" to songStream("song-0", "Lagu Nol", "Artis Z"),
+            ),
+        )
+        val player = FakePlayer()
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val vm = newViewModel(repo, playerRepo)
+
+        vm.togglePlayPause()
+        assertTrue(vm.uiState.value.isPlaying)
+        player.throwOnStop = RuntimeException("engine mati")
+
+        vm.previous("song-0")
+
+        val state = vm.uiState.value
+        assertNotNull(state.error)
+        assertTrue(state.error!!.contains("Gagal", ignoreCase = true))
+        assertFalse(state.isPlaying)
+        assertEquals("Lagu Satu", state.title)
+    }
+
+    @Test
+    fun nextTanpaArgumenDiUjungAntreanStopGagalMenampilkanError() = runVmTest {
+        // Ujung antrean repeat OFF: repository menghentikan playback
+        // lewat step() — bila stop() itu melempar, advance() harus
+        // menampilkan error, bukan membiarkan lemparan lolos ke UI.
+        val player = FakePlayer()
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val vm = newViewModel(threeSongRepo(), playerRepo)
+
+        vm.setQueue(listOf("song-1", "song-2"))
+        vm.togglePlayPause()
+        vm.next()
+        assertEquals("Lagu Dua", vm.uiState.value.title)
+        assertTrue(vm.uiState.value.isPlaying)
+        player.throwOnStop = RuntimeException("engine mati")
+
+        vm.next() // ujung antrean: stop gagal
+
+        val state = vm.uiState.value
+        assertNotNull(state.error)
+        assertTrue(state.error!!.contains("Gagal", ignoreCase = true))
+        assertFalse(state.isPlaying)
+        assertEquals("Lagu Dua", state.title)
+    }
+
+    @Test
+    fun nextTanpaArgumenStreamUrlKosongMenampilkanErrorBukanCrash() = runVmTest {
+        // Track meta hilang + stream hasil prefetch ber-URL kosong:
+        // metadata lagu berikut ADA (judul/artis tampil dari prefetch),
+        // tapi URL stream kosong ditolak repository sebelum menyentuh
+        // player — advance() harus menampilkan error, bukan crash dan
+        // bukan memutar URL kosong ke ExoPlayer.
+        val repo = FakeMusicRepository(
+            audioById = mapOf(
+                "song-1" to songStream("song-1", "Lagu Satu", "Artis A"),
+                "song-2" to songStream("song-2", "Lagu Dua", "Artis B", streamUrl = ""),
+            ),
+        )
+        val player = FakePlayer()
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val vm = newViewModel(repo, playerRepo)
+
+        vm.setQueue(listOf("song-1", "song-2"))
+        vm.togglePlayPause()
+        assertTrue(vm.uiState.value.isPlaying)
+
+        vm.next()
+
+        val state = vm.uiState.value
+        assertNotNull(state.error)
+        assertTrue(state.error!!.contains("diputar", ignoreCase = true))
+        assertFalse(state.isPlaying)
+        assertTrue(player.urls.none { it.isBlank() }) // URL kosong tak pernah ke player
+    }
+
+    @Test
+    fun togglePlayPausePauseGagalMenampilkanErrorDanIsPlayingTetapTrue() = runVmTest {
+        // Pause gagal: audio kemungkinan masih jalan, jadi isPlaying
+        // harus TETAP true (bukan berbohong jadi false) + error jeda
+        // Indonesia tampil — pesan berasal dari jalur error repository.
+        val player = FakePlayer()
+        val playerRepo = PlayerRepository(MapAudioSource(), player, FakeScheduler())
+        val vm = newViewModel(threeSongRepo(), playerRepo)
+
+        vm.togglePlayPause()
+        assertTrue(vm.uiState.value.isPlaying)
+        player.throwOnPause = RuntimeException("engine mati")
+
+        vm.togglePlayPause()
+
+        val state = vm.uiState.value
+        assertTrue(state.isPlaying)
+        assertNotNull(state.error)
+        assertEquals("Gagal menjeda lagu. Coba lagi.", state.error)
+    }
+
+    @Test
+    fun setSleepTimerGagalMenampilkanErrorDanPenandaTidakBerubah() = runVmTest {
+        // Scheduler menolak penjadwalan: sebelum B3 lemparan ini lolos
+        // ke pemanggil UI (crash) padahal timer belum terpasang — kini
+        // error tampil dan penanda menit tetap null (tidak berbohong
+        // timer terpasang).
+        val playerRepo = PlayerRepository(
+            MapAudioSource(), FakePlayer(), ThrowingScheduler(),
+        )
+        val vm = newViewModel(threeSongRepo(), playerRepo)
+
+        vm.setSleepTimer(15)
+
+        val state = vm.uiState.value
+        assertNotNull(state.error)
+        assertTrue(state.error!!.contains("sleep timer", ignoreCase = true))
+        assertNull(state.sleepTimerMinutes)
     }
 }

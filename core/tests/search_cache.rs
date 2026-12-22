@@ -172,6 +172,39 @@ fn none_vs_some_filter_is_a_separate_network_call() {
     );
 }
 
+/// RUST3 C2: query yang bertabrakan di bawah skema sanitasi file
+/// lama ("a b" vs "a_b" sama-sama menjadi `search_a_b_none.json`)
+/// harus memanggil jaringan masing-masing — panggilan kedua TIDAK
+/// boleh disajikan hasil cache panggilan pertama.
+#[test]
+fn queries_colliding_under_old_sanitization_are_separate_network_calls() {
+    let (port, count) = start_server();
+    let c = client(port, "collide-space");
+    assert!(c.search("a b", None).is_ok());
+    assert!(c.search("a_b", None).is_ok());
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        2,
+        "RUST3 C2: 'a b' and 'a_b' must not share a cache entry"
+    );
+}
+
+/// RUST3 C2 (ambiguitas pemisah): ("a:b", filter "c") dan ("a",
+/// filter "b:c") dulu membangun string kunci yang IDENTIK
+/// (`search:a:b:c`); kunci length-prefix harus memisahkan keduanya.
+#[test]
+fn query_filter_separator_ambiguity_is_a_separate_network_call() {
+    let (port, count) = start_server();
+    let c = client(port, "collide-sep");
+    assert!(c.search("a:b", Some("c")).is_ok());
+    assert!(c.search("a", Some("b:c")).is_ok());
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        2,
+        "RUST3 C2: ('a:b','c') and ('a','b:c') must not share a cache entry"
+    );
+}
+
 /// (d) TES MANUAL (`#[ignore]`): setelah TTL 300 detik lewat, `search()`
 /// dengan query+filter sama harus memanggil jaringan lagi.
 ///

@@ -277,7 +277,7 @@ terasa lambat tanpa terlihat di kode aplikasi.
 
 | Sinyal | Status (terverifikasi hari ini) | Gunanya |
 |---|---|---|
-| `reportFullyDrawn()` | **ADA** — `HomeScreen.kt:105`, di `LaunchedEffect(uiState)` saat Home pertama keluar dari `Loading` (Success/Empty/Error), guard sekali per proses, menunggu `withFrameNanos` dulu supaya sinyal tidak mendahului gambar (worker D4) | Logcat `Fully drawn ... in ...ms` = TTFD resmi. Thumbnail sengaja TIDAK ditunggu (placeholder sudah tampil). |
+| `reportFullyDrawn()` | **ADA** — `HomeScreen.kt` (`FullyDrawnReporter`, di `LaunchedEffect(uiState)`) saat Home pertama keluar dari `Loading` (Success/Empty), guard sekali per proses, menunggu **DUA frame** supaya sinyal tidak mendahului gambar (worker E3; **koreksi 2026-12-22 terhadap deskripsi D4** yang menulis satu `withFrameNanos`: frame N menggambar konten, frame N+1 memastikan draw frame N selesai; flag baru disetel setelah keduanya lolos) | Logcat `Fully drawn ... in ...ms` = TTFD resmi. Thumbnail sengaja TIDAK ditunggu (placeholder sudah tampil). |
 | Splash berbasis tema | **ADA** — `MainActivity` bertema `Theme.MusicToday.Splash` di manifest (starting window teal + play putih, worker F3); `setTheme` sebelum `super.onCreate` | TTID terasa instan (bukan jendela putih). Bukan `installSplashScreen` (library `core-splashscreen` belum ada). |
 | Stempel waktu `Log.d("ColdStart", …)` | **TIDAK ADA** — grep `ColdStart|SystemClock` di `app/src/main/java` = 0 hasil | **Koreksi terhadap COLDSTART-RAM.md §8.2.2** (mengklaim stempel ditambahkan di `MusicTodayApp` + `MainActivity`): stempel itu tidak ada di kode saat ini — kemungkinan di-revert atau tidak pernah mendarat. Akibatnya pemisahan waktu core-vs-engine (§5.3) TIDAK bisa dilakukan dari logcat begitu saja. |
 

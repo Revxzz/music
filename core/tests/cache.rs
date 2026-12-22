@@ -82,3 +82,54 @@ fn invalidate_removes_entry_and_missing_key_is_fine() {
     // Menghapus kunci yang tidak ada bukan error.
     cache.invalidate("tidak-ada");
 }
+
+#[test]
+fn keys_that_collided_under_sanitization_are_separate_entries() {
+    // RUST3 C2: di bawah skema sanitasi lama, ketiga kunci ini
+    // dipetakan ke SATU file (`search_a_b_none.json`) — pencarian
+    // "a b" bisa menerima hasil cache pencarian "a_b". Masing-masing
+    // kunci kini harus menyimpan dan mengembalikan badannya sendiri.
+    let cache = FileCache::new(tmpdir("collision"));
+    let pairs = [
+        ("search:a b:none", "body-space"),
+        ("search:a_b:none", "body-underscore"),
+        ("search:a/b:none", "body-slash"),
+    ];
+    for (key, body) in pairs {
+        cache.put(key, body).unwrap();
+    }
+    for (key, body) in pairs {
+        assert_eq!(
+            cache.get(key, 3600).as_deref(),
+            Some(body),
+            "key {key} must keep its own entry"
+        );
+    }
+    // Menghapus satu kunci yang dulu bertabrakan tidak boleh
+    // menyentuh kunci lainnya.
+    cache.invalidate("search:a b:none");
+    assert_eq!(cache.get("search:a b:none", 3600), None);
+    assert_eq!(
+        cache.get("search:a_b:none", 3600).as_deref(),
+        Some("body-underscore")
+    );
+    assert_eq!(
+        cache.get("search:a/b:none", 3600).as_deref(),
+        Some("body-slash")
+    );
+}
+
+#[test]
+fn legacy_sanitized_file_is_never_served() {
+    // RUST3 C2: entri yang ditulis skema lama (nama file hasil
+    // sanitasi, mis. `search_a_b_none.json`) tidak boleh lagi dipakai
+    // — `path()` baru tidak pernah mengarah ke nama file itu, jadi
+    // `get` harus miss meski file lamanya masih ada di direktori.
+    // File lama itu yatim dan akan direklamasi oleh cap eviksi 10 MB.
+    let dir = tmpdir("legacy");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("search_a_b_none.json"), "stale-body").unwrap();
+    let cache = FileCache::new(dir);
+    assert_eq!(cache.get("search:a b:none", 3600), None);
+    assert_eq!(cache.get("search:a_b:none", 3600), None);
+}

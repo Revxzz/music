@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Resource launch yang WAJIB selamat dari shrinkResources (A8, 2026-12-22).
+     Build debug mengaktifkan isShrinkResources = true
+     (app/build.gradle.kts); tanpa pengaman eksplisit, satu resource
+     launch yang terlewat analisis statis = crash saat dibuka
+     (Resources$NotFoundException) atau splash/ikon hilang diam-diam.
+     Semua entri di bawah ini SUDAH dirujuk hari ini (manifest, tema,
+     atau drawable lain) dan diverifikasi ada — keep.xml di sini adalah
+     sabuk pengaman, bukan penyelamat resource yatim:
+     - @mipmap/ic_launcher, @mipmap/ic_launcher_round,
+       @string/app_name: AndroidManifest.xml (icon/roundIcon/label).
+     - @style/Theme.MusicToday: tema <application> + setTheme() di
+       MainActivity.onCreate sebelum super.onCreate.
+     - @style/Theme.MusicToday.Splash: tema MainActivity di manifest.
+     - @drawable/splash_background: android:windowBackground tema splash.
+     - @drawable/ic_launcher_foreground: windowSplashScreenAnimatedIcon
+       tema splash + splash_background.xml + adaptive icon
+       (mipmap-anydpi-v26/ic_launcher.xml, ic_launcher_round.xml).
+     - @drawable/ic_launcher_background: adaptive icon (kedua XML di atas).
+     - @color/splash_background: windowSplashScreenBackground +
+       windowSplashScreenIconBackgroundColor tema splash +
+       splash_background.xml.
+     SENGAJA TIDAK di-keep (resource yatim — lihat docs/ledger-wave/a8.md):
+     @drawable/logo_musictoday, @mipmap/ic_launcher_foreground,
+     @color/splash_icon. Men-keep mereka hanya mengawetkan bobot mati di
+     APK; bila koordinator memutuskan memakainya, referensi baru itu
+     sendiri yang akan menahan mereka (atau keep.xml diperbarui saat itu). -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@mipmap/ic_launcher,@mipmap/ic_launcher_round,@string/app_name,@style/Theme.MusicToday,@style/Theme.MusicToday.Splash,@drawable/splash_background,@drawable/ic_launcher_foreground,@drawable/ic_launcher_background,@color/splash_background" />

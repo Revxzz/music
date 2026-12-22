@@ -6,16 +6,24 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.painter.ColorPainter
@@ -25,6 +33,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.musictoday.player.DownloadWorker
 import com.musictoday.player.RepeatMode
+import com.musictoday.ui.library.AddToPlaylistDialog
+import com.musictoday.ui.library.AddToPlaylistViewModel
 
 /**
  * Layar Player (Task 5C): judul/artis/cover, kontrol play/pause/next,
@@ -40,6 +50,9 @@ import com.musictoday.player.RepeatMode
  * menimpa dengan logikanya sendiri (mis. `viewModel.previous(id)` /
  * `viewModel.next(id)` dengan id dari antrean pemanggil).
  * [onShowLyrics] membuka [LyricsScreen].
+ * [addToPlaylistViewModel] (D1, opsional): bila diisi, tampil tombol
+ * "Tambah ke playlist" yang membuka dialog pilih/buat playlist untuk
+ * lagu yang sedang diputar.
  */
 @Composable
 fun PlayerScreen(
@@ -47,6 +60,7 @@ fun PlayerScreen(
     onPrevious: () -> Unit = { viewModel.previous() },
     onNext: () -> Unit = { viewModel.next() },
     onShowLyrics: () -> Unit = {},
+    addToPlaylistViewModel: AddToPlaylistViewModel? = null,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -62,7 +76,7 @@ fun PlayerScreen(
                 Text("Memuat…")
             }
         } else {
-            playerContent(state, viewModel, onPrevious, onNext, onShowLyrics)
+            playerContent(state, viewModel, onPrevious, onNext, onShowLyrics, addToPlaylistViewModel)
         }
     }
 }
@@ -74,7 +88,10 @@ private fun playerContent(
     onPrevious: () -> Unit,
     onNext: () -> Unit,
     onShowLyrics: () -> Unit,
+    addToPlaylistViewModel: AddToPlaylistViewModel?,
 ) {
+    // D1: dialog "Tambah ke playlist" untuk lagu yang sedang diputar.
+    var showAddToPlaylist by remember { mutableStateOf(false) }
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         state.error?.let { error ->
             Text(
@@ -107,6 +124,38 @@ private fun playerContent(
         Text(state.title, style = MaterialTheme.typography.titleLarge)
         Text(state.artist, style = MaterialTheme.typography.bodyMedium)
         state.duration?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+
+        Spacer(Modifier.height(16.dp))
+        // D4: progress bar + seek — posisi mengikuti ExoPlayer lewat
+        // state (pengamat posisi ViewModel, tick 500 ms); geser =
+        // seekPreview saat drag + seekTo sekali saat jari dilepas.
+        // Slider mati bila durasi belum diketahui (tidak ada batas atas
+        // yang benar untuk dijepit). dragPositionMs lokal supaya nilai
+        // yang dilepas adalah nilai drag terakhir, bukan state yang
+        // mungkin tertinggal satu frame recomposition.
+        var dragPositionMs by remember { mutableStateOf<Long?>(null) }
+        val sliderValue = dragPositionMs ?: state.positionMs
+        val sliderMax = state.durationMs.coerceAtLeast(1L)
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Slider(
+                value = sliderValue.coerceIn(0L, sliderMax).toFloat(),
+                onValueChange = {
+                    dragPositionMs = it.toLong()
+                    viewModel.seekPreview(it.toLong())
+                },
+                onValueChangeFinished = {
+                    viewModel.seekTo(dragPositionMs ?: state.positionMs)
+                    dragPositionMs = null
+                },
+                valueRange = 0f..sliderMax.toFloat(),
+                enabled = state.durationMs > 0,
+            )
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Text(formatMs(sliderValue), style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.weight(1f))
+                Text(formatMs(state.durationMs), style = MaterialTheme.typography.bodySmall)
+            }
+        }
 
         Spacer(Modifier.height(24.dp))
         // Baris kontrol: Sebelumnya/Putar/Berikutnya. Sebelumnya &
@@ -165,6 +214,12 @@ private fun playerContent(
         // markDownloaded (perbaikan I9). Enqueue unik (KEEP): tap
         // ganda tidak membuat duplikat.
         val context = LocalContext.current
+        // B7: tap Unduh bisa gagal SEBELUM worker berjalan (WorkManager
+        // tidak ter-init) — enqueue() mengembalikan false, bukan crash.
+        // Tampilkan pesan ramah di tempat, jangan diam-diam tidak terjadi
+        // apa-apa; status unduhan yang sudah antre/berjalan tetap tampil
+        // di Library ("Gagal" bila worker mencatat FAILED).
+        var downloadEnqueueError by remember { mutableStateOf(false) }
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -174,13 +229,70 @@ private fun playerContent(
             }
             TextButton(
                 onClick = {
+                    downloadEnqueueError = false
                     viewModel.currentSongForDownload()?.let { song ->
-                        DownloadWorker.enqueue(context, song.id, song)
+                        if (!DownloadWorker.enqueue(context, song.id, song)) {
+                            downloadEnqueueError = true
+                        }
                     }
                 },
                 enabled = state.songId.isNotBlank() && !state.isLoading,
             ) {
                 Text("Unduh")
+            }
+            // D1: tambah lagu yang sedang diputar ke playlist (pilih
+            // yang ada / buat baru). Lagu diambil dari metadata yang
+            // sama dengan jalur Unduh di atas.
+            if (addToPlaylistViewModel != null) {
+                TextButton(
+                    onClick = { showAddToPlaylist = true },
+                    enabled = state.songId.isNotBlank() && !state.isLoading,
+                ) {
+                    Text("Tambah ke playlist")
+                }
+            }
+        }
+        if (showAddToPlaylist && addToPlaylistViewModel != null) {
+            AddToPlaylistDialog(
+                viewModel = addToPlaylistViewModel,
+                song = viewModel.currentSongForDownload(),
+                onDismiss = { showAddToPlaylist = false },
+            )
+        }
+        if (downloadEnqueueError) {
+            Text(
+                "Unduhan gagal dimulai. Coba lagi.",
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+
+        Spacer(Modifier.height(24.dp))
+        // D4: antrean — daftar yang akan diputar dalam urutan putar
+        // (shuffle ikut di sini); lagu saat ini ditandai dan tidak bisa
+        // ditap (sudah diputar); tap lagu lain pindah ke lagu itu.
+        // Judul/artis kosong = metadata belum diketahui pemutar.
+        if (state.queue.isNotEmpty()) {
+            Text("Antrean", style = MaterialTheme.typography.titleSmall)
+            LazyColumn(modifier = Modifier.heightIn(max = 200.dp)) {
+                itemsIndexed(state.queue) { index, track ->
+                    val isCurrent = index == state.queueCurrentIndex
+                    TextButton(
+                        onClick = { viewModel.playQueueTrack(track.id) },
+                        enabled = !isCurrent,
+                    ) {
+                        Text(
+                            text = track.title.ifBlank { "Judul tidak diketahui" } +
+                                " — " + track.artist.ifBlank { "Artis tidak diketahui" } +
+                                if (isCurrent) " (Sedang diputar)" else "",
+                            color = if (isCurrent) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                        )
+                    }
+                }
             }
         }
 
@@ -210,4 +322,10 @@ private fun playerContent(
             Text("Timer tidur aktif: $it menit", style = MaterialTheme.typography.bodySmall)
         }
     }
+}
+
+/** D4: "m:ss" dari milidetik (label waktu progress bar). */
+private fun formatMs(ms: Long): String {
+    val totalSeconds = ms.coerceAtLeast(0L) / 1000
+    return "${totalSeconds / 60}:${(totalSeconds % 60).toString().padStart(2, '0')}"
 }

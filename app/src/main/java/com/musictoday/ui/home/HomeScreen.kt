@@ -24,10 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,6 +34,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import com.musictoday.ColdStartTrace
 import com.musictoday.data.smallThumbnail
 import com.musictoday.ui.player.QueueTrack
 import com.musictoday.ui.player.songQueueTracks
@@ -73,36 +71,47 @@ fun HomeScreen(
     }
 
     // Cold start GILA (COLDSTART-RAM.md §8, butir 4): sinyal "fully
-    // drawn" resmi untuk pengukuran TTFD. Saat Home pertama kali keluar
-    // dari Loading (Success / Empty / Error — konten pertama yang
-    // dilihat pengguna), beri tahu sistem bahwa aplikasi sudah tergambar
-    // penuh; logcat mencatat `Fully drawn ... in ...ms` untuk batch
-    // ukur (§5.3). Hanya sekali (guard `reported` + framework sendiri
-    // mengabaikan panggilan ulang per activity): refresh atau retry
-    // sesudahnya bukan cold start. Bila Home tidak pernah keluar dari
-    // Loading (jaringan menggantung), sinyal tidak dikirim — sistem
-    // tetap mencatat `Displayed` dari frame pertama, jadi pengukuran
-    // TTID tidak hilang. Tidak ada perilaku yang berubah:
+    // drawn" resmi untuk pengukuran TTFD. Saat Home pertama kali
+    // menampilkan konten yang berhasil dimuat (Success / Empty), beri
+    // tahu sistem bahwa aplikasi sudah tergambar penuh; logcat mencatat
+    // `Fully drawn ... in ...ms` untuk batch ukur (§5.3). Hanya sekali
+    // (guard di [FullyDrawnReporter]; framework sendiri juga mengabaikan
+    // panggilan ulang per activity): refresh atau retry sesudahnya bukan
+    // cold start. Bila Home tidak pernah menampilkan konten (jaringan
+    // menggantung di Loading, atau Error), sinyal tidak dikirim — Error
+    // sengaja TIDAK melapor (E3): layar error bukan konten yang berhasil
+    // tampil; sistem tetap mencatat `Displayed` dari frame pertama, jadi
+    // pengukuran TTID tidak hilang, sementara TTFD yang hilang tetap
+    // terlihat hilang di batch ukur, bukan tertutup sinyal palsu.
+    // Selain sinyalnya sendiri, tidak ada perilaku UI yang berubah:
     // `reportFullyDrawn()` murni sinyal pengukuran, tanpa SplashScreen
-    // library (lihat §8 butir 4 kenapa `installSplashScreen()` ditunda).
+    // library (lihat §8 butir 4 kenapa `installSplashScreen()` ditunda). Thumbnail sengaja TIDAK ditunggu
+    // (placeholder sudah tampil; menunggu gambar jaringan membuat TTFD
+    // tak terbatas jaringan).
     //
-    // D4 (gelombang 50 agent): tunggu SATU frame lewat `withFrameNanos`
-    // sebelum melapor. `LaunchedEffect` jalan setelah rekomposisi
-    // commit, TAPI sebelum frame berisi konten baru itu digambar —
-    // melapor di situ terlalu dini (sinyal mendahului gambar sampai
-    // satu frame). Setelah `withFrameNanos` kembali, frame yang
-    // menggambar konten sudah diproduksi, jadi sinyal tepat saat UI
-    // pertama benar-benar selesai digambar. Pola yang sama dipakai
-    // MainActivity untuk startService setelah frame pertama. Thumbnail
-    // sengaja TIDAK ditunggu (placeholder sudah tampil; menunggu
-    // gambar jaringan membuat TTFD tak terbatas jaringan).
+    // E3 (2026-12-22, perbaikan D4): D4 menunggu SATU `withFrameNanos`,
+    // yang kembali di AWAL frame berikutnya — sebelum frame itu digambar —
+    // jadi sinyal mendahului gambar sampai satu frame. [FullyDrawnReporter]
+    // menunggu DUA frame (frame N menggambar konten, frame N+1 memastikan
+    // draw frame N selesai) dan baru melapor sesudahnya; flag "sudah
+    // melapor" baru disetel setelah kedua tunggu lolos, jadi pembatalan
+    // saat menunggu tidak menghabiskan jatah satu kali itu. Pola yang
+    // sama (satu `withFrameNanos`) tetap dipakai MainActivity untuk
+    // startService setelah frame pertama — di sana memang cukup, karena
+    // start service hanya perlu berada di luar jalur frame pertama,
+    // bukan menunggu gambar selesai.
     val context = LocalContext.current
-    var fullyDrawnReported by remember { mutableStateOf(false) }
+    val fullyDrawnReporter = remember {
+        FullyDrawnReporter(report = { (context as? Activity)?.reportFullyDrawn() })
+    }
     LaunchedEffect(uiState) {
-        if (!fullyDrawnReported && uiState !is HomeUiState.Loading) {
-            fullyDrawnReported = true
-            withFrameNanos { }
-            (context as? Activity)?.reportFullyDrawn()
+        if (fullyDrawnReporter.reportIfReady(
+            uiState is HomeUiState.Success || uiState is HomeUiState.Empty,
+        )) {
+            // E4 (2026-12-22): stempel TTFD sisi aplikasi — selisih
+            // dengan app_onCreate_start ≈ TTFD; bandingkan dengan
+            // `Fully drawn ... in ...ms` sistem di logcat yang sama.
+            ColdStartTrace.mark("fully_drawn")
         }
     }
 

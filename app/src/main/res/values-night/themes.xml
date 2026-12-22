@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- D6 (dark mode): varian malam dari Theme.MusicToday — latar jendela
+     activity gelap saat SISTEM dalam mode gelap, supaya tidak ada
+     kilatan terang di balik konten Compose sebelum frame pertama.
+     Catatan: ini hanya mengikuti uiMode sistem. Bila pengguna memilih
+     "Gelap" di Pengaturan sementara sistem terang, latar jendela tetap
+     terang — konten Compose (yang menutup seluruh jendela) tetap gelap;
+     hanya starting window yang tidak ikut. Mengubah uiMode aplikasi
+     secara programatik butuh AppCompatDelegate (dependensi baru) dan
+     tidak diambil di D6. Tema splash tidak didefinisikan ulang di sini:
+     ia mewarisi Theme.MusicToday dan tetap memakai drawable splash teal. -->
+<resources>
+    <style name="Theme.MusicToday" parent="android:Theme.Material.NoActionBar" />
+</resources>

@@ -8,11 +8,17 @@ import java.io.File
  * playlist, antrean, unduhan). Signature di sini adalah kontrak antar-task;
  * jangan diubah sepihak.
  *
- * Class ini `open` (dan [getFavorites] `open`) supaya tes dapat membuat
- * stub yang melempar secara deterministik — mensimulasikan kegagalan muat
- * TIDAK bisa dilakukan dengan menutup RoomDatabase, karena
- * SQLiteOpenHelper membuka ulang DB in-memory yang kosong beserta
- * skemanya pada query berikutnya (lihat LibraryViewModelTest).
+ * Class ini `open` (dan [getFavorites], [getHistory], [getPlaylists],
+ * [getDownloads], [removeFavorite], [deletePlaylist], [createPlaylist],
+ * [addToPlaylist], [getPlaylist], [removeFromPlaylist] `open`) supaya
+ * tes dapat membuat stub yang melempar secara deterministik per jalur —
+ * mensimulasikan kegagalan muat TIDAK bisa dilakukan dengan menutup
+ * RoomDatabase, karena SQLiteOpenHelper membuka ulang DB in-memory yang
+ * kosong beserta skemanya pada query berikutnya (lihat
+ * LibraryViewModelTest). Metode yang di-`open` adalah yang dipakai jalur
+ * error ViewModel playlist lokal + Library (B4/B5): tiap kegagalan DB
+ * harus berujung pada state Error yang ramah, dan stub adalah
+ * satu-satunya cara membuktikan jalur itu terpanggil saat runtime.
  *
  * Catatan: lagu yang difavoritkan / masuk riwayat / playlist / antrean
  * selalu disimpan dulu ke tabel `songs` (insert-if-absent) agar join DAO
@@ -31,7 +37,11 @@ open class LibraryRepository(private val db: MusicDatabase) {
         }
     }
 
-    suspend fun removeFavorite(songId: String) {
+    // G5 (2026-12-22): `open` khusus untuk testability — sama seperti
+    // `getFavorites` (897ec6e): stub tes perlu membuat jalur gagal
+    // removeFavorite/deletePlaylist/getHistory melempar secara
+    // deterministik. Tanpa perubahan perilaku produksi.
+    open suspend fun removeFavorite(songId: String) {
         db.favoriteDao().delete(songId)
     }
 
@@ -61,15 +71,19 @@ open class LibraryRepository(private val db: MusicDatabase) {
         }
     }
 
-    suspend fun getHistory(limit: Int = 50): List<Song> {
+    open suspend fun getHistory(limit: Int = 50): List<Song> {
         return db.historyDao().getHistorySongs(limit).map { it.toSong() }
     }
 
-    suspend fun createPlaylist(name: String): Long {
+    // open supaya tes dapat membuat stub yang melempar secara
+    // deterministik (pola yang sama dengan getFavorites di atas).
+    open suspend fun createPlaylist(name: String): Long {
         return db.playlistDao().insert(PlaylistEntity(name = name))
     }
 
-    suspend fun addToPlaylist(playlistId: Long, song: Song) {
+    // open supaya tes dapat membuat stub yang melempar secara
+    // deterministik (pola yang sama dengan getFavorites di atas).
+    open suspend fun addToPlaylist(playlistId: Long, song: Song) {
         // M4: getMaxPosition()+1 lalu insert harus atomik — bila tidak,
         // dua panggilan bersamaan menghitung posisi yang sama.
         db.withTransaction {
@@ -81,7 +95,7 @@ open class LibraryRepository(private val db: MusicDatabase) {
         }
     }
 
-    suspend fun deletePlaylist(playlistId: Long) {
+    open suspend fun deletePlaylist(playlistId: Long) {
         // M9: hapus lagu-lagu playlist dalam transaksi yang sama dengan
         // hapus playlistnya — bila tidak, baris playlist_songs jadi yatim.
         db.withTransaction {
@@ -90,7 +104,7 @@ open class LibraryRepository(private val db: MusicDatabase) {
         }
     }
 
-    suspend fun getPlaylist(playlistId: Long): PlaylistWithSongs? {
+    open suspend fun getPlaylist(playlistId: Long): PlaylistWithSongs? {
         // C8: 2 query — playlist + lagu JOIN ORDER BY position (DAO).
         // Dipakai layar detail playlist lokal; sebelumnya tidak ada akses
         // satu-playlist (hanya getPlaylists() untuk semua), jadi tap
@@ -100,13 +114,13 @@ open class LibraryRepository(private val db: MusicDatabase) {
         return PlaylistWithSongs(playlist = entity.toPlaylist(), songs = songs)
     }
 
-    suspend fun removeFromPlaylist(playlistId: Long, songId: String) {
+    open suspend fun removeFromPlaylist(playlistId: Long, songId: String) {
         // Hapus satu lagu; celah posisi yang tertinggal tidak masalah —
         // urutan ditentukan ORDER BY position, bukan posisi berurutan.
         db.playlistSongDao().delete(playlistId, songId)
     }
 
-    suspend fun getPlaylists(): List<PlaylistWithSongs> {
+    open suspend fun getPlaylists(): List<PlaylistWithSongs> {
         // M10: dulu N+1 query (satu getSongsForPlaylist per playlist).
         // Kini 2 query total: semua playlist + semua lagu semua playlist
         // dalam satu JOIN, lalu dikelompokkan di memori (urutan posisi
@@ -163,7 +177,17 @@ open class LibraryRepository(private val db: MusicDatabase) {
         }
     }
 
-    suspend fun getDownloads(): List<Download> {
+    open suspend fun getDownloads(): List<Download> {
         return db.downloadDao().getAll().map { it.toDownload() }
+    }
+
+    /**
+     * D2 (2026-12-22): satu baris unduhan untuk satu lagu, atau null
+     * bila belum pernah diunduh. Dipakai [LocalAudioSource] (lewat
+     * `PlaybackService.getEngine`) untuk me-resolve file lokal saat
+     * memutar unduhan.
+     */
+    suspend fun getDownload(songId: String): Download? {
+        return db.downloadDao().getBySongId(songId)?.toDownload()
     }
 }

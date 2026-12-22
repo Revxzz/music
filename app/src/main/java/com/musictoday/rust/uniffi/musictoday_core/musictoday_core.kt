@@ -746,6 +746,8 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -768,6 +770,8 @@ fun uniffi_musictoday_core_checksum_method_musictoday_artist(
 fun uniffi_musictoday_core_checksum_method_musictoday_audio(
 ): Short
 fun uniffi_musictoday_core_checksum_method_musictoday_charts(
+): Short
+fun uniffi_musictoday_core_checksum_method_musictoday_clear_fallback(
 ): Short
 fun uniffi_musictoday_core_checksum_method_musictoday_download(
 ): Short
@@ -858,6 +862,8 @@ fun uniffi_musictoday_core_fn_method_musictoday_audio(`ptr`: Pointer,`id`: RustB
 ): RustBuffer.ByValue
 fun uniffi_musictoday_core_fn_method_musictoday_charts(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_musictoday_core_fn_method_musictoday_clear_fallback(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
 fun uniffi_musictoday_core_fn_method_musictoday_download(`ptr`: Pointer,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_musictoday_core_fn_method_musictoday_explore(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1014,6 +1020,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_musictoday_core_checksum_method_musictoday_charts() != 19445.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_musictoday_core_checksum_method_musictoday_clear_fallback() != 47269.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_musictoday_core_checksum_method_musictoday_download() != 58892.toShort()) {
@@ -1495,6 +1504,19 @@ public interface MusicTodayInterface {
     fun `charts`(): HomeResponse
     
     /**
+     * M3 (RUST3): reset manual penanda "mode cadangan" — Kotlin
+     * memanggil ini saat app start, pull-to-refresh, atau ganti
+     * jaringan. Sebelumnya satu-satunya reset adalah otomatis: sukses
+     * primer ytapi (F5/B6) atau cache hit atas data ytapi (M1). Bila
+     * ytapi pulih tetapi pengguna hanya membuka layar ter-cache,
+     * tanpa reset manual flag tidak pernah padam sampai ada request
+     * jaringan berikutnya. Idempotent: aman dipanggil saat flag
+     * sudah false. Exposed as `clearFallback()` in Kotlin (binding
+     * perlu regen dari `.so` baru — lihat `core/BRIDGE.md`).
+     */
+    fun `clearFallback`()
+    
+    /**
      * `GET /api/download/v3?id=...&type=audio` — download info; never
      * cached, pre-selects audio-only Opus 71 kbps (see `api.rs`).
      */
@@ -1725,6 +1747,29 @@ open class MusicToday: Disposable, AutoCloseable, MusicTodayInterface
     }
     )
     }
+    
+
+    
+    /**
+     * M3 (RUST3): reset manual penanda "mode cadangan" — Kotlin
+     * memanggil ini saat app start, pull-to-refresh, atau ganti
+     * jaringan. Sebelumnya satu-satunya reset adalah otomatis: sukses
+     * primer ytapi (F5/B6) atau cache hit atas data ytapi (M1). Bila
+     * ytapi pulih tetapi pengguna hanya membuka layar ter-cache,
+     * tanpa reset manual flag tidak pernah padam sampai ada request
+     * jaringan berikutnya. Idempotent: aman dipanggil saat flag
+     * sudah false. Exposed as `clearFallback()` in Kotlin (binding
+     * perlu regen dari `.so` baru — lihat `core/BRIDGE.md`).
+     */
+    override fun `clearFallback`() {
+        return callWithPointer {
+            uniffiRustCall() { _status ->
+                UniffiLib.INSTANCE.uniffi_musictoday_core_fn_method_musictoday_clear_fallback(
+                    it, _status)
+            }
+        }
+    }
+    
     
 
     

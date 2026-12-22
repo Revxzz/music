@@ -1,8 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Adaptive launcher icon (API 26+). Foreground + background dipisah agar
      launcher bisa menerapkan mask (lingkaran, squircle, teardrop) dan efek
-     parallax. Pada API < 26, sistem memakai PNG legacy di mipmap-{density}/. -->
+     parallax. Pada API < 26, sistem memakai PNG legacy di mipmap-{density}/.
+     Foreground = logo ASLI (mipmap-xxxhdpi/ic_launcher_foreground.png,
+     mark putih + titik oranye di atas transparan, isi dalam safe zone 66dp),
+     di atas background teal #0D9488 yang sama dengan logo — jadi ikon
+     adaptif menampilkan logo asli, bukan placeholder segitiga putih.
+     Catatan: @drawable/ic_launcher_foreground adalah vektor placeholder
+     lain (hanya dipakai splash screen) — JANGAN tukar qualifier ini
+     kembali ke @drawable tanpa mengganti vektor itu dulu. -->
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
     <background android:drawable="@drawable/ic_launcher_background" />
-    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
 </adaptive-icon>

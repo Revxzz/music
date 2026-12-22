@@ -20,9 +20,13 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,9 +35,15 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import com.musictoday.data.local.Song
 import com.musictoday.data.smallThumbnail
+import com.musictoday.ui.library.AddToPlaylistDialog
+import com.musictoday.ui.library.AddToPlaylistViewModel
 import com.musictoday.ui.player.QueueTrack
+import com.musictoday.ui.player.isSongItem
 import com.musictoday.ui.player.songQueueTracks
+import com.musictoday.ui.player.toQueueTrack
+import com.musictoday.ui.player.toSong
 import uniffi.musictoday_core.MusicItem
 
 /**
@@ -45,16 +55,23 @@ import uniffi.musictoday_core.MusicItem
  * Fix Pass 2 (F3): [onItemClick] menerima item yang ditap + antrean
  * lagu dari hasil pencarian saat itu, supaya tap lagu mengisi antrean
  * dari hasil tersebut (bukan hanya membuka player).
+ *
+ * D1: [addToPlaylistViewModel] (opsional) — bila diisi, tiap baris lagu
+ * mendapat tombol "+ Playlist" yang membuka dialog pilih/buat playlist
+ * untuk lagu itu (tanpa mengubah perilaku tap baris).
  */
 @Composable
 fun SearchScreen(
     viewModel: SearchViewModel,
     onItemClick: (MusicItem, List<QueueTrack>) -> Unit,
+    addToPlaylistViewModel: AddToPlaylistViewModel? = null,
     modifier: Modifier = Modifier,
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val query by viewModel.query.collectAsState()
     val selectedFilter by viewModel.selectedFilter.collectAsState()
+    // D1: lagu yang sedang dipilih untuk dialog "Tambah ke playlist".
+    var pendingSong by remember { mutableStateOf<Song?>(null) }
 
     Column(modifier = modifier.fillMaxSize()) {
         OutlinedTextField(
@@ -155,7 +172,16 @@ fun SearchScreen(
                                 "Hasil teratas",
                                 style = MaterialTheme.typography.titleMedium,
                             )
-                            MusicItemRow(item = topResult, onClick = { onItemClick(topResult, queue) })
+                            MusicItemRow(
+                                item = topResult,
+                                onClick = { onItemClick(topResult, queue) },
+                                // D1: hanya lagu yang bisa masuk playlist.
+                                onAddToPlaylist = if (addToPlaylistViewModel != null && isSongItem(topResult)) {
+                                    { pendingSong = topResult.toQueueTrack().toSong() }
+                                } else {
+                                    null
+                                },
+                            )
                         }
                     }
                 }
@@ -164,10 +190,24 @@ fun SearchScreen(
                         item = item,
                         onClick = { onItemClick(item, queue) },
                         modifier = Modifier.padding(horizontal = 16.dp),
+                        // D1: hanya lagu yang bisa masuk playlist.
+                        onAddToPlaylist = if (addToPlaylistViewModel != null && isSongItem(item)) {
+                            { pendingSong = item.toQueueTrack().toSong() }
+                        } else {
+                            null
+                        },
                     )
                 }
             }
         }
+    }
+    // D1: dialog "Tambah ke playlist" untuk lagu yang dipilih di atas.
+    if (pendingSong != null && addToPlaylistViewModel != null) {
+        AddToPlaylistDialog(
+            viewModel = addToPlaylistViewModel,
+            song = pendingSong,
+            onDismiss = { pendingSong = null },
+        )
     }
 }
 
@@ -188,6 +228,8 @@ fun MusicItemRow(
     item: MusicItem,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    // D1: bila diisi, tampil tombol "+ Playlist" di ujung baris.
+    onAddToPlaylist: (() -> Unit)? = null,
 ) {
     Row(
         modifier = modifier
@@ -207,7 +249,13 @@ fun MusicItemRow(
                 .size(56.dp)
                 .clip(RoundedCornerShape(6.dp)),
         )
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            // D1: bobot supaya tombol "+ Playlist" menempel di ujung
+            // kanan; tanpa tombol, kolom tetap selebar sebelumnya
+            // (weight hanya membagi sisa ruang di baris).
+            modifier = Modifier.weight(1f),
+        ) {
             Text(
                 text = item.title,
                 style = MaterialTheme.typography.bodyMedium,
@@ -223,6 +271,11 @@ fun MusicItemRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+        }
+        if (onAddToPlaylist != null) {
+            TextButton(onClick = onAddToPlaylist) {
+                Text("+ Playlist")
             }
         }
     }

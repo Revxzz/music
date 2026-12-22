@@ -311,4 +311,63 @@ class AlbumViewModelTest {
         assertTrue(state is AlbumUiState.Success)
         assertEquals("Negoro Angin", (state as AlbumUiState.Success).album.title)
     }
+
+    // ------------------------------------------------------------------
+    // B6: kegagalan jembatan native (LinkageError) → Error, bukan crash.
+    // repository.album() memanggil bridge UniFFI; bila .so/simbol
+    // native atau kelas binding hilang, yang dilempar adalah Error
+    // (UnsatisfiedLinkError / NoClassDefFoundError), bukan Exception —
+    // catch (e: Exception) di load() tidak menangkapnya dan aplikasi
+    // crash. Tes ini gagal sebelum perbaikan B6 (Error lolos dari
+    // coroutine load dan runTest gagal).
+    // ------------------------------------------------------------------
+
+    @Test
+    fun load_gagalUnsatisfiedLinkError_mengeksposErrorBukanCrash() = runTest {
+        val vm = AlbumViewModel(
+            FakeMusicRepository(
+                albumError = UnsatisfiedLinkError(
+                    "dlopen failed: library \"libmusictoday_core.so\" not found",
+                ),
+            ),
+            "MPREb_Td7gsVHlRUa",
+            StandardTestDispatcher(testScheduler),
+        )
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertTrue(state is AlbumUiState.Error)
+        assertTrue((state as AlbumUiState.Error).message.contains("libmusictoday_core"))
+    }
+
+    @Test
+    fun load_gagalNoClassDefFoundError_mengeksposErrorBukanCrash() = runTest {
+        val vm = AlbumViewModel(
+            FakeMusicRepository(
+                albumError = NoClassDefFoundError("uniffi/musictoday_core/MusicToday"),
+            ),
+            "MPREb_Td7gsVHlRUa",
+            StandardTestDispatcher(testScheduler),
+        )
+        advanceUntilIdle()
+
+        assertTrue(vm.uiState.value is AlbumUiState.Error)
+    }
+
+    @Test
+    fun retry_setelahLinkageError_memuatUlangSukses() = runTest {
+        val fake = FakeMusicRepository(albumError = UnsatisfiedLinkError("native hilang"))
+        val vm = AlbumViewModel(fake, "MPREb_Td7gsVHlRUa", StandardTestDispatcher(testScheduler))
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value is AlbumUiState.Error)
+
+        fake.albumError = null
+        vm.retry()
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertTrue(state is AlbumUiState.Success)
+        assertEquals("Negoro Angin", (state as AlbumUiState.Success).album.title)
+        assertEquals(2, fake.albumCalls.size)
+    }
 }

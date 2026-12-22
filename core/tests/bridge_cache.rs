@@ -23,6 +23,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
+/// Cache file name for the `home` key under the RUST3 C2 scheme
+/// (`<tag>-<fnv1a-64(key)>.json`, see `cache.rs`): FNV-1a-64 of
+/// "home" is 402d1bcc7e6f9d6e. The literal is pinned here on purpose
+/// — if the scheme changes, these tests fail loudly instead of
+/// silently testing nothing (a stale `home.json` would simply be
+/// ignored by the new `path()`).
+const HOME_CACHE_FILE: &str = "home-402d1bcc7e6f9d6e.json";
+
 fn sample(name: &str) -> String {
     std::fs::read_to_string(format!(
         "{}/../docs/api-samples/{name}.json",
@@ -94,7 +102,7 @@ fn new_with_cache_constructs_and_creates_dir() {
 
 /// F1: `home()` through the same `with_cache` chain the bridge uses
 /// serves the second call from cache — 1 network request for 2 calls
-/// — and writes the `home.json` cache file (TTL 1h).
+/// — and writes the `home-<hash>.json` cache file (TTL 1h).
 #[test]
 fn home_second_call_served_from_cache() {
     let (port, count) = start_server(sample("home"));
@@ -112,13 +120,13 @@ fn home_second_call_served_from_cache() {
         "F1: second home() must not hit the network again"
     );
     assert!(
-        dir.join("home.json").exists(),
+        dir.join(HOME_CACHE_FILE).exists(),
         "F1: home() must write the cache file"
     );
 }
 
 /// F1 (live, `#[ignore]`): bridge-level proof. `MusicToday::
-/// new_with_cache` hits the real API, writes `home.json`, and the
+/// new_with_cache` hits the real API, writes `home-<hash>.json`, and the
 /// second `home()` returns the POISONED cache content (the recorded
 /// sample) instead of fresh live data — only possible if the bridge
 /// client really reads the cache.
@@ -130,10 +138,10 @@ fn live_bridge_home_second_call_served_from_cache() {
         .expect("new_with_cache must succeed");
     let first = core.home().expect("live home() must succeed");
     assert!(!first.sections.is_empty());
-    let cache_file = dir.join("home.json");
+    let cache_file = dir.join(HOME_CACHE_FILE);
     assert!(
         cache_file.exists(),
-        "F1: bridge home() must write home.json in the given dir"
+        "F1: bridge home() must write home-<hash>.json in the given dir"
     );
     // Poison the cache with the recorded sample, then call again.
     let sample_json = sample("home");
@@ -157,7 +165,11 @@ fn corrupt_cache_entry_is_treated_as_miss() {
     let (port, count) = start_server(sample("home"));
     let dir = tmpdir("corrupt");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("home.json"), "{\"success\":true,\"sections\":[{").unwrap();
+    std::fs::write(
+        dir.join(HOME_CACHE_FILE),
+        "{\"success\":true,\"sections\":[{",
+    )
+    .unwrap();
     let c = YtapiClient::with_base(&format!("http://127.0.0.1:{port}"))
         .unwrap()
         .with_cache(FileCache::new(&dir))
@@ -194,7 +206,7 @@ fn wrong_shape_cache_entry_is_treated_as_miss() {
     let dir = tmpdir("wrong-shape");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
-        dir.join("home.json"),
+        dir.join(HOME_CACHE_FILE),
         r#"{"success":true,"sections":"bukan-array"}"#,
     )
     .unwrap();

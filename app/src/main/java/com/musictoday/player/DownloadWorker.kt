@@ -86,33 +86,56 @@ class DownloadWorker(
     private val db: MusicDatabase,
     private val urlProvider: DownloadUrlProvider,
     private val httpClient: OkHttpClient = DEFAULT_CLIENT,
+    /**
+     * B7: seam tes untuk pencatatan selesai ([LibraryRepository.markDownloaded]).
+     * Null = jalur produksi. Tes memasang lambda yang melempar untuk membuktikan
+     * kegagalan pencatatan tidak menghapus file lengkap dan tidak crash.
+     */
+    private val onDownloaded: (suspend (songId: String, filePath: String) -> Unit)? = null,
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val songId = inputData.getString(KEY_SONG_ID)
             ?: return@withContext Result.failure()
+        // B7: songId kosong tidak punya file/DB yang bermakna — gagalkan
+        // langsung tanpa menulis baris ber-PK kosong.
+        if (songId.isBlank()) return@withContext Result.failure()
+        // ID YouTube hanya berisi [A-Za-z0-9_-]; saring sisanya demi keamanan path.
+        // Dihitung di awal (B7) supaya jalur gagal sebelum provider pun bisa
+        // membersihkan parsial lewat fail().
+        val safeId = songId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+        if (safeId.isBlank()) return@withContext Result.failure()
 
+        val downloadsDir = File(applicationContext.filesDir, DOWNLOADS_DIR).apply { mkdirs() }
         // Perbaikan I9: pastikan baris `songs` ada SEBELUM `markDownloaded`
         // (UPDATE … WHERE id = :songId) dipanggil di akhir — tanpa baris itu
         // update mengenai 0 baris dan badge "terunduh" tidak pernah muncul.
         // Metadata dibawa dari pemanggil lewat createRequest(songId, song).
+        // B7: insert metadata lagu TIDAK boleh crash worker bila DB
+        // bermasalah (mis. disk penuh) — kegagalan di sini berakhir di
+        // baris FAILED seperti jalur gagal lainnya, bukan exception
+        // yang lolos dari doWork() tanpa jejak di tabel `downloads`.
         val songTitle = inputData.getString(KEY_SONG_TITLE)
         if (songTitle != null) {
-            db.songDao().insertIfAbsent(
-                SongEntity(
-                    id = songId,
-                    title = songTitle,
-                    artistName = inputData.getString(KEY_SONG_ARTIST).orEmpty(),
-                    albumName = inputData.getString(KEY_SONG_ALBUM).orEmpty(),
-                    durationSeconds = inputData.getInt(KEY_SONG_DURATION, 0),
-                    thumbnailUrl = inputData.getString(KEY_SONG_THUMBNAIL),
+            try {
+                db.songDao().insertIfAbsent(
+                    SongEntity(
+                        id = songId,
+                        title = songTitle,
+                        artistName = inputData.getString(KEY_SONG_ARTIST).orEmpty(),
+                        albumName = inputData.getString(KEY_SONG_ALBUM).orEmpty(),
+                        durationSeconds = inputData.getInt(KEY_SONG_DURATION, 0),
+                        thumbnailUrl = inputData.getString(KEY_SONG_THUMBNAIL),
+                    )
                 )
-            )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                return@withContext fail(
+                    songId, File(downloadsDir, "$safeId.opus"), DownloadStatus.FAILED
+                )
+            }
         }
-
-        val downloadsDir = File(applicationContext.filesDir, DOWNLOADS_DIR).apply { mkdirs() }
-        // ID YouTube hanya berisi [A-Za-z0-9_-]; saring sisanya demi keamanan path.
-        val safeId = songId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
 
         // N5: resolusi URL + ekstensi dilakukan SEBELUM targetFile dihitung
         // dan SEBELUM upsert — targetFile dipakai untuk mengecek file
@@ -121,29 +144,48 @@ class DownloadWorker(
         // provider (mis. download/v3 tanpa URL) ditangani fail() seperti
         // dulu: file parsial lama (.opus, ekstensi lama) dibersihkan dan
         // status FAILED dicatat — lihat fail(): baris dibuat bila belum ada.
+        // B7: provider bisa melempar Error juga (mis. UnsatisfiedLinkError
+        // bila .so native gagal dimuat — Error, bukan Exception). Tangkap
+        // Throwable supaya kegagalan itu berakhir di baris FAILED, bukan
+        // crash worker. CancellationException tetap dilempar ulang.
         val (url, extension) = try {
             urlProvider.getDownloadUrlWithExtension(songId)
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             return@withContext fail(songId, File(downloadsDir, "$safeId.opus"), DownloadStatus.FAILED)
         }
         val targetFile = File(downloadsDir, "$safeId.$extension")
 
         val startedAt = System.currentTimeMillis()
-        val existing = db.downloadDao().getBySongId(songId)
+        val existing = try {
+            db.downloadDao().getBySongId(songId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            return@withContext fail(songId, targetFile, DownloadStatus.FAILED)
+        }
         var downloadedSize = if (targetFile.exists()) targetFile.length() else 0L
-        db.downloadDao().upsert(
-            (existing ?: DownloadEntity(songId = songId, startedAt = startedAt)).copy(
-                status = DownloadStatus.DOWNLOADING,
-                downloadedSize = downloadedSize,
-                progress = 0,
-                // N5: label kualitas mengikuti format sebenarnya, bukan
-                // lagi hardcode "opus" — file .mp3 berlabel "opus" sama
-                // menyesatkannya dengan ekstensi yang salah.
-                quality = extension,
-            ),
-        )
+        // B7: upsert awal juga dilindungi seperti insertIfAbsent di atas —
+        // DB yang gagal di titik ini sebelumnya melempar keluar doWork()
+        // tanpa status apa pun (baris macet / tidak ada).
+        try {
+            db.downloadDao().upsert(
+                (existing ?: DownloadEntity(songId = songId, startedAt = startedAt)).copy(
+                    status = DownloadStatus.DOWNLOADING,
+                    downloadedSize = downloadedSize,
+                    progress = 0,
+                    // N5: label kualitas mengikuti format sebenarnya, bukan
+                    // lagi hardcode "opus" — file .mp3 berlabel "opus" sama
+                    // menyesatkannya dengan ekstensi yang salah.
+                    quality = extension,
+                ),
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            return@withContext fail(songId, targetFile, DownloadStatus.FAILED)
+        }
 
         try {
             val requestBuilder = Request.Builder().url(url)
@@ -153,6 +195,17 @@ class DownloadWorker(
             val response = httpClient.newCall(requestBuilder.build()).execute()
             try {
                 if (!response.isSuccessful) {
+                    // B7: HTTP 429/5xx itu sementara (rate limit / server
+                    // error) — retry TERBATAS seperti IOException jaringan
+                    // (runAttemptCount < 3, backoff eksponensial di
+                    // createRequest), parsial dipertahankan, baris tetap
+                    // DOWNLOADING. 4xx lain (mis. 404) tetap FAILED
+                    // langsung: mengulanginya tidak akan mengubah hasil.
+                    if (isTransientHttp(response.code) &&
+                        runAttemptCount < MAX_NETWORK_RETRIES
+                    ) {
+                        return@withContext Result.retry()
+                    }
                     return@withContext fail(songId, targetFile, DownloadStatus.FAILED)
                 }
                 val body = response.body
@@ -234,7 +287,12 @@ class DownloadWorker(
                             downloadedSize += read
                             if (downloadedSize - lastReportedBytes >= PROGRESS_REPORT_BYTES) {
                                 lastReportedBytes = downloadedSize
-                                reportProgress(songId, downloadedSize, totalSize)
+                                // B7: progres hanya kosmetik — kegagalan DB
+                                // saat melaporkannya tidak boleh menggagalkan
+                                // (dan menghapus parsial) unduhan yang sehat.
+                                runCatching {
+                                    reportProgress(songId, downloadedSize, totalSize)
+                                }
                             }
                         }
                     } finally {
@@ -248,8 +306,33 @@ class DownloadWorker(
                 response.close()
             }
 
-            // Selesai: catat unduhan + tandai lagu sudah terunduh.
-            LibraryRepository(db).markDownloaded(songId, targetFile.absolutePath)
+            // B7: pencatatan selesai juga bisa gagal (DB bermasalah) —
+            // file-nya SUDAH lengkap, jadi jangan hapus via fail().
+            // Catat FAILED sambil mempertahankan file + path-nya: percobaan
+            // berikut me-resume dari file lengkap itu dan mencoba mencatat
+            // lagi. Tanpa ini, exception lolos dari doWork() tanpa status
+            // (baris macet DOWNLOADING) padahal file sudah utuh di disk.
+            try {
+                onDownloaded?.invoke(songId, targetFile.absolutePath)
+                    ?: LibraryRepository(db).markDownloaded(songId, targetFile.absolutePath)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                runCatching {
+                    val row = db.downloadDao().getBySongId(songId)
+                    val size = targetFile.length()
+                    db.downloadDao().upsert(
+                        (row ?: DownloadEntity(songId = songId, startedAt = startedAt)).copy(
+                            filePath = targetFile.absolutePath,
+                            fileSize = size,
+                            downloadedSize = size,
+                            progress = 100,
+                            status = DownloadStatus.FAILED,
+                        ),
+                    )
+                }
+                return@withContext Result.failure()
+            }
             Result.success()
         } catch (e: CancellationException) {
             // FR3-11 B-2: sebelum lempar ulang, catat CANCELLED + hapus
@@ -264,24 +347,26 @@ class DownloadWorker(
             // agar WorkManager mencatat CANCELLED, bukan FAILED.
             throw e
         } catch (e: IOException) {
-            // C5-2: jaringan putus di tengah unduhan (IOException dari
-            // OkHttp) sebelumnya langsung fail() → FAILED terminal DAN
-            // parsial dihapus — gangguan sesaat memaksa unduh ulang dari
-            // nol. Sekarang: coba lagi TERBATAS (runAttemptCount < 3,
-            // backoff eksponensial di createRequest) TANPA menghapus
-            // parsial dan TANPA menandai FAILED — percobaan berikut
-            // me-resolve URL baru (URL lama bisa kedaluwarsa) dan
-            // me-resume dari parsial lewat header Range. Baris DB tetap
-            // DOWNLOADING selama retry. Setelah batas habis, FAILED
-            // seperti dulu. Pembatalan (isStopped) tetap CANCELLED.
+            // B7: storage penuh (ENOSPC) BUKAN gangguan jaringan — retry
+            // tidak akan membebaskan ruang, jadi FAILED langsung (parsial
+            // dihapus fail(), membebaskan ruang; pengguna bisa coba lagi
+            // setelah mengosongkan storage). Tanpa ini, unduhan yang
+            // kehabisan disk di-retry 3x sia-sia sambil tetap DOWNLOADING.
             if (isStopped) {
                 fail(songId, targetFile, DownloadStatus.CANCELLED)
+            } else if (isStorageFull(e)) {
+                fail(songId, targetFile, DownloadStatus.FAILED)
             } else if (runAttemptCount < MAX_NETWORK_RETRIES) {
                 Result.retry()
             } else {
                 fail(songId, targetFile, DownloadStatus.FAILED)
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            // B7: Error (mis. UnsatisfiedLinkError dari JNI di tengah
+            // unduhan) sebelumnya lolos dari catch Exception dan membunuh
+            // worker tanpa status — kini berakhir di FAILED seperti
+            // kegagalan lain. CancellationException sudah ditangkap di
+            // atas, jadi tidak tertelan di sini.
             fail(songId, targetFile, if (isStopped) DownloadStatus.CANCELLED else DownloadStatus.FAILED)
         }
     }
@@ -315,7 +400,11 @@ class DownloadWorker(
      * bagus dari percobaan sebelumnya — baris COMPLETED dibiarkan utuh.
      */
     private suspend fun fail(songId: String, targetFile: File, status: String): Result {
-        val existing = db.downloadDao().getBySongId(songId)
+        // B7: baca/tulis DB di sini dilindungi runCatching — fail() adalah
+        // jalur terakhir semua kegagalan; bila DB-nya sendiri yang rusak,
+        // fail() tidak boleh melempar keluar doWork() (tanpa status) dan
+        // tetap mengembalikan Result.failure().
+        val existing = runCatching { db.downloadDao().getBySongId(songId) }.getOrNull()
         // FR3-11 B-3: file lengkap yang dilindungi adalah file yang
         // dicatat baris DB (filePath), BUKAN tebakan targetFile pemanggil
         // — jalur gagal-provider memanggil fail() dengan tebakan ".opus",
@@ -346,15 +435,17 @@ class DownloadWorker(
             runCatching { targetFile.delete() }
         }
         if (existing != null && !complete) {
-            db.downloadDao().upsert(
-                existing.copy(
-                    filePath = null,
-                    fileSize = 0L,
-                    downloadedSize = 0L,
-                    progress = 0,
-                    status = status,
-                ),
-            )
+            runCatching {
+                db.downloadDao().upsert(
+                    existing.copy(
+                        filePath = null,
+                        fileSize = 0L,
+                        downloadedSize = 0L,
+                        progress = 0,
+                        status = status,
+                    ),
+                )
+            }
         } else if (existing == null) {
             // N5: kegagalan terjadi sebelum baris DOWNLOADING di-upsert —
             // provider gagal saat resolusi URL (doWork memanggil provider
@@ -363,9 +454,11 @@ class DownloadWorker(
             // padahal dulu (provider dipanggil sesudah upsert) barisnya
             // selalu tercatat FAILED. Unduhan yang sudah COMPLETED tidak
             // pernah sampai ke sini (cabang `complete` di atas).
-            db.downloadDao().upsert(
-                DownloadEntity(songId = songId, status = status),
-            )
+            runCatching {
+                db.downloadDao().upsert(
+                    DownloadEntity(songId = songId, status = status),
+                )
+            }
         }
         // BUG-SWEEP-B1 butir 24 (AUDIT-KOTLIN-DOWNLOAD B-5): fail() selalu
         // Result.failure() bahkan untuk CANCELLED — DB berkata CANCELLED
@@ -382,14 +475,37 @@ class DownloadWorker(
     }
 
     /**
+     * B7: HTTP sementara — rate limit / galat server; layak retry terbatas.
+     * 4xx lain (mis. 404) permanen untuk URL itu dan langsung FAILED.
+     */
+    private fun isTransientHttp(code: Int): Boolean = code == 429 || code in 500..599
+
+    /**
+     * B7: storage penuh — IOException dari OkHttp/FileOutputStream yang
+     * rantai cause-nya menyebut ENOSPC / "No space left on device".
+     * Bukan gangguan jaringan: retry tidak membebaskan ruang.
+     */
+    private fun isStorageFull(e: Throwable): Boolean {
+        var current: Throwable? = e
+        while (current != null) {
+            val message = current.message.orEmpty()
+            if ("ENOSPC" in message || "No space left on device" in message) return true
+            current = current.cause
+        }
+        return false
+    }
+
+    /**
      * Factory untuk injeksi [MusicDatabase] + [DownloadUrlProvider] (wiring Task 5).
      * `httpClient` bisa di-injeksi (default [DEFAULT_CLIENT]) agar tes bisa
      * memakai client fake tanpa jaringan (perbaikan I8, putaran revisi 1).
+     * `onDownloaded` seam tes B7 (lihat konstruktor worker).
      */
     class Factory(
         private val db: MusicDatabase,
         private val urlProvider: DownloadUrlProvider,
         private val httpClient: OkHttpClient = DEFAULT_CLIENT,
+        private val onDownloaded: (suspend (songId: String, filePath: String) -> Unit)? = null,
     ) : WorkerFactory() {
         override fun createWorker(
             appContext: Context,
@@ -397,7 +513,7 @@ class DownloadWorker(
             workerParameters: WorkerParameters,
         ): ListenableWorker? {
             return if (workerClassName == DownloadWorker::class.java.name) {
-                DownloadWorker(appContext, workerParameters, db, urlProvider, httpClient)
+                DownloadWorker(appContext, workerParameters, db, urlProvider, httpClient, onDownloaded)
             } else {
                 null
             }
@@ -464,13 +580,27 @@ class DownloadWorker(
                 .build()
         }
 
-        /** Antrekan unduhan satu lagu; bila sudah antre/berjalan, jangan duplikat. */
-        fun enqueue(context: Context, songId: String, song: Song? = null) {
-            WorkManager.getInstance(context).enqueueUniqueWork(
-                WORK_NAME_PREFIX + songId,
-                ExistingWorkPolicy.KEEP,
-                createRequest(songId, song),
-            )
+        /**
+         * Antrekan unduhan satu lagu; bila sudah antre/berjalan, jangan duplikat.
+         *
+         * B7: mengembalikan false (bukan crash) bila WorkManager tidak bisa
+         * dipakai — mis. `WorkManager.getInstance` melempar
+         * IllegalStateException karena aplikasi bukan Configuration.Provider
+         * (init rusak). Pemanggil (PlayerScreen) menampilkan pesan ramah
+         * dari nilai ini; tanpa ini, tap Unduh bisa crash aplikasi sebelum
+         * worker sempat berjalan.
+         */
+        fun enqueue(context: Context, songId: String, song: Song? = null): Boolean {
+            return try {
+                WorkManager.getInstance(context).enqueueUniqueWork(
+                    WORK_NAME_PREFIX + songId,
+                    ExistingWorkPolicy.KEEP,
+                    createRequest(songId, song),
+                )
+                true
+            } catch (e: Exception) {
+                false
+            }
         }
     }
 }

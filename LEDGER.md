@@ -1608,3 +1608,148 @@ satu gelombang datar, semua selesai, tidak ada yang macet. Commit lokal
 - BELUM TERBUKTI: kompilasi + lolos tes HANYA bisa dibuktikan CI
   (Gradle tidak bisa jalan di VM ini; tidak ada kotlinc lokal). Perlu
   run CI berikutnya.
+
+## Gelombang rombak total 2026-12-22
+
+- Latar (fakta dari handoff koordinator, BELUM ada di LEDGER base 48da0bd —
+  bagian ini ditulis worker H4, 2026-12-22 ~21:10 WIB):
+  * Run #22 (50996028467, commit 76d46257 = base 48da0bd di sini) SUCCESS;
+    tes Kotlin 0 FAILED (terverifikasi dari raw job log, 420 baris);
+    artefak musictoday-debug-apks 16.986.189 B, sha256 ab84059a… (cocok).
+  * APK v4 dikirim ke Malik 20:20 WIB (arm64 ~10,6 MB, armv7 ~9,3 MB;
+    libjnidispatch.so ada di keduanya; libmusictoday_core.so cocok
+    dengan .so hasil rebuild).
+  * Malik lapor 20:37 WIB: v4 TETAP crash saat dibuka. Artinya crash
+    BUKAN (hanya) jalur native-load — perbaikan JNA 5.17.0 + catch
+    Throwable + degraded mode sudah ada di v4 dan crash tetap terjadi.
+  * Yang MASIH BELUM ADA: logcat, model HP, versi Android, dan ukuran
+    page size perangkat Malik (sudah diminta 20:37 WIB, belum diterima).
+    Tanpa itu, akar crash v4 BELUM TERBUKTI — semua diagnosis di bawah
+    ini adalah hipotesis yang harus dibuktikan di CI/perangkat.
+- Tujuan gelombang: rombak total jalur startup + crash-safety agar APK
+  bisa dibuka di perangkat Malik; bukan sekadar satu perbaikan lagi di
+  jalur yang sudah diperbaiki. Hasil tiap worker dibuktikan lewat CI
+  (kompilasi Kotlin + tes) dan/atau perangkat; klaim tanpa bukti tidak
+  dicatat sebagai selesai.
+- Pembagian 50 worker, kelompok A–H (satu gelombang datar):
+  * Rincian tugas per worker TIDAK ada di base ini dan TIDAK dikarang
+    di sini — koordinator yang menetapkan dan melengkapi statusnya.
+  * Yang diketahui H4 dari worktree yang sudah ada: kelompok H mencakup
+    worker h2, h3, h4, h5 (branch wave/h2, wave/h3, wave/h4, wave/h5).
+    Tugas masing-masing worker H2/H3/H5 di luar kewenangan H4; status
+    mereka TIDAK dicatat di sini.
+  * H4 (bagian ini + docs/ROMBAK-TOTAL-2026-12-22.md): dokumentasi
+    gelombang — selesai di worktree wave/h4 (commit menyusul di bawah).
+- Status per kelompok: BELUM DIKETAHUI H4 — koordinator melengkapi
+  setelah tiap worker lapor (commit hash + level bukti L1–L4).
+  Jangan membaca bagian ini sebagai "semua kelompok selesai".
+- Yang sudah diperbaiki SEBELUM gelombang ini (jangan diulang tanpa
+  alasan baru; detail di bagian "Crash saat buka + tidak ada gambar
+  (APK v3)" di atas): JNA 5.17.0@aar; createSharedCore catch Throwable
+  + degraded mode (sharedCore nullable, UnavailableMusicRepository /
+  AudioSource / DownloadUrlProvider); MediaSession.Builder try/catch;
+  coil-network-okhttp:3.0.4 + placeholder di 9 call site;
+  R8 -dontwarn java.awt.** + coil3.PlatformContext; 5 tes
+  PlayerViewModelTest run #21; hang runTest (cd18f73 / f031329 /
+  897ec6e / ea81abb).
+- Aturan gelombang (dari instruksi koordinator): worktree sendiri per
+  worker, commit lokal, JANGAN push; JANGAN sentuh .github/workflows/*;
+  JANGAN commit .so; JANGAN ubah base URL https://yt.apime.cyou;
+  JANGAN lemahkan tes; diff kecil, jangan reformat baris tak terkait.
+- Bukti yang masih dibutuhkan gelombang ini: (1) CI hijau untuk tiap
+  commit yang menyentuh Kotlin (Gradle rusak di VM — kompilasi Kotlin
+  hanya terbukti lewat CI); (2) APK hasil CI dibuka di perangkat Malik
+  tanpa crash + logcat bila masih crash; (3) cargo test tetap
+  142/0/20 bila ada worker menyentuh Rust.
+
+### Integrasi gelombang (2026-12-22, cabang `wave/integrasi-rombak-total`)
+
+- Metode: cherry-pick urutan A → B → C → D → E → F → G → H dari base
+  48da0bd, tiap konflik diselesaikan manual dengan membaca kedua sisi.
+  50 commit cherry-pick + 3 commit perbaikan integrator + 1 commit
+  H5. Commit LOKAL saja; tidak ada push dari integrator.
+- HEAD integrasi: `fdbaad2` (H5). Total diff vs base: 172 file,
+  +21.465/−544 (termasuk 62 file tes; 753 anotasi `@Test` di tree,
+  base 453 → gelombang +300 — klaim worker 468/475 SALAH, lihat h5.md).
+- Keputusan arsitektur (alasan lengkap di tiap fragment
+  `docs/ledger-wave/*.md` + commit integrasi):
+  * (a) Init core: **A11** (lazy-getter + buildCore()) menang atas E1
+    (CoreHolder Deferred). Alasan: tes kontrak G3 ditulis untuk teks/
+    perilaku A11; A11 langsung menarget crash-on-launch (isolasi per
+    langkah + retry terlihat); maksud E1 (init core di luar onCreate)
+    tetap terpenuhi — langkah CORE jalan di LaunchedEffect pada
+    Dispatchers.Default. **E1 DIBUANG seluruhnya** (produksi +
+    AsyncCoreInitTest); adaptasi SharedCoreWiringTest/CoreUnavailableTest
+    E1 tidak diambil. Maksud A1 (guard per langkah), E2 (guard provider),
+    A9 (ImageLoader Factory), E4 (stempel) diterapkan ulang di atas A11.
+  * (b) Guard getEngine: A3 + bagian unik A7 (hapus fallback
+    `RustAudioSource()` tanpa argumen). Duplikasi A7-1 tidak diambil.
+  * (c) Crash log: **A12 menang** (`last-crash.txt`, satu file menimpa).
+    Tes G3 yang mengunci `crash-<unik>.txt` diadaptasi ke kontrak A12
+    (dua crash → satu file, isi crash terakhir) — bukan dihapus.
+  * (d) Kunci cache mood: **satu skema — length-prefix F2**
+    (`mood:{len}:{params}:{browse_id}`), sudah mencakup browse_id/M7.
+    `mood_cache.rs` digabung: 3 tes F2 + 2 tes F3 (tes F3 menguji
+    PERILAKU dari isi respons, bukan format kunci — berlaku di atas
+    skema F2; server pembeda-isi F3 ditransplantasi sebagai
+    `start_content_server`).
+  * (e) Tema: **palet teal H3 + logika ThemeMode D6**, satu file
+    `ui/theme/Theme.kt`; **satu layar Settings** (cache D3 + tema D6).
+    `SettingsViewModel` digabung: konstruktor utama
+    (cacheCleaner, appInfo, themePreferences?) + konstruktor ringkas
+    `SettingsViewModel(prefs)` untuk tes D6; fallback tema lokal bila
+    themePreferences null (tes D3 tetap kompilasi tanpa konteks Android).
+  * (f) HomeViewModel: perubahan A2 + B1 identik — diambil B1 sebagai
+    tes saja (produksi sudah masuk via A2).
+  * (g) Urutan gabung file multi-worker diikuti sesuai rencana;
+    `binding.kt` hasil regen F3 dipertahankan identik (termasuk patch
+    manual `open` + `clearFallback`); `proguard-rules.pro` = komentar
+    audit A5 + aturan C3; `build.gradle.kts` = C1 + C4 + G1 + G3
+    (dep ui-test dideduplikasi).
+  * (h) Tes kontrak G3/G2: G3 diadaptasi ke teks nyata A11/A12 (judul
+    `MusicToday belum bisa memuat musik`, badan `Mesin musik tidak bisa
+    dimuat …`, tombol `Coba Lagi`, file `last-crash.txt`); G2 V4
+    terpenuhi premisnya (fallback in-memory A4 di `buildVerified`).
+    **G2 V3 sempat MERAH saat digabung** — A3 hanya menjaga
+    `buildExoPlayer`, `audioSourceFactory?.invoke()` tidak dijaga —
+    diperbaiki integrator dengan guard Throwable yang sama di `getEngine`
+    (commit `0f3348b`); tes V3 menjadi regression test-nya. Tes G3
+    `crashTanpaHandlerSebelumnya…` juga diadaptasi: handler A12 tanpa
+    handler sebelumnya mematikan proses (killProcess + exitProcess,
+    perilaku produksi yang disengaja) sehingga tidak bisa dipanggil
+    dalam proses tes — yang diuji jalur penulisannya langsung.
+  * (i) H5 (verifikasi klaim, `docs/ledger-wave/h5.md`): B5/B6 "L4" →
+    L1; total tes 468/475 → 753; klaim D4 soal `withFrameNanos` salah
+    (E3 benar — 2 frame); `docs/STARTUP-MEASURE-PLAN-2026-12-22.md:280`
+    dikoreksi ke deskripsi E3 saat konsolidasi ini.
+- Perbaikan integrator lain (bukan dari worker):
+  * Rust gabung F2/F3/F5: kurung tutup `fn path()` hilang di `cache.rs`
+    (safe_key sempat tersarang di dalam path()); duplikat `fn tmpdir`
+    di `fallback_flag.rs`; komentar `//!` di tengah file `mood_cache.rs`
+    (ilegal); tes F5 membaca `home.json` padahal skema F2
+    `home-<hash>.json` (diadaptasi: cari `home-*.json`, tegaskan tepat
+    satu). Semua di commit `3168d7c`.
+  * MainActivity: objek `NoOpPlayer` mati milik A2 dihapus (A11 memakai
+    `UnavailablePlayer`); `as? MusicTodayApp` + `app?.audioSource ?:
+    UnavailableAudioSource` A2 dipertahankan.
+- Verifikasi integrator (2026-12-22):
+  * Rust: `cargo test` **165 lolos / 0 gagal / 20 ignored** (25 binary;
+    baseline 142 + 23 tes baru F1–F5 — F1 +3, F2 +7, F3 +5, F4 +5,
+    F5 +3; satu kegagalan awal `second_core` adalah interaksi F2×F5
+    di atas, bukan cacat F5); `cargo fmt --check` bersih;
+    `cargo clippy --all-targets` 0 warning. (Catatan: satu run awal
+    menghitung 150 karena cargo berhenti di binary yang gagal — angka
+    165 dari run lengkap yang diulang dua kali.)
+  * Kotlin: **BELUM TERBUKTI apa pun** — kompilasi + 753 @Test hanya
+    bisa dibuktikan CI (Gradle rusak di VM). Jangan klaim lolos sebelum
+    run CI hijau + raw log dibaca.
+  * A6 rustflags 16 KB (`-Wl,-z,max-page-size=16384`, kedua target)
+    ada di `.cargo/config.toml` hasil integrasi — `.so` baru tetap
+    harus di-rebuild (cargo-ndk) + di-upload via browser Malik.
+- Masih butuh (di luar integrator): push cabang integrasi (parent,
+  via connector — file PNG H1/H2 + workflow TIDAK bisa lewat
+  push-files, pakai browser Malik); rebuild `.so` (Rust F1–F5 + flag
+  A6) + upload; run CI + baca raw log (total tes + BUILD SUCCESSFUL
+  + 0 error annotation); verifikasi isi APK (SHA, ukuran per ABI,
+  libjnidispatch.so, .so baru, coil-network); kirim APK ke Malik +
+  smoke test perangkat; logcat/model HP bila masih crash.

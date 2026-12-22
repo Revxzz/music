@@ -22,6 +22,7 @@ import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.navArgument
+import androidx.navigation.navDeepLink
 import com.musictoday.NowPlayingState
 import kotlinx.coroutines.flow.Flow
 import com.musictoday.data.MusicRepository
@@ -41,6 +42,8 @@ import com.musictoday.ui.detail.PlaylistScreen
 import com.musictoday.ui.detail.PlaylistViewModel
 import com.musictoday.ui.home.HomeScreen
 import com.musictoday.ui.home.HomeViewModel
+import com.musictoday.ui.library.AddToPlaylistViewModel
+import com.musictoday.ui.library.AddToPlaylistViewModelFactory
 import com.musictoday.ui.library.LibraryScreen
 import com.musictoday.ui.library.LibraryViewModel
 import com.musictoday.ui.library.LibraryViewModelFactory
@@ -53,8 +56,15 @@ import com.musictoday.ui.player.PlayerViewModelFactory
 import com.musictoday.ui.player.QueueTrack
 import com.musictoday.ui.player.isSongItem
 import com.musictoday.ui.player.toQueueTrack
+import com.musictoday.ui.settings.SettingsScreen
+import com.musictoday.ui.settings.SettingsViewModel
+import com.musictoday.ui.theme.ThemePreferences
 import com.musictoday.ui.search.SearchScreen
 import com.musictoday.ui.search.SearchViewModel
+import com.musictoday.ui.settings.RealCacheCleaner
+import com.musictoday.ui.settings.SettingsScreen
+import com.musictoday.ui.settings.SettingsViewModel
+import com.musictoday.ui.settings.readAppInfo
 import uniffi.musictoday_core.MusicItem
 
 /**
@@ -93,6 +103,9 @@ object Routes {
     const val PLAYER = "player/{songId}?coverUrl={coverUrl}"
     const val LYRICS = "lyrics/{songId}?artist={artist}&title={title}"
     const val MOODS = "moods"
+    /** D3 + D6: layar Pengaturan — info aplikasi + hapus cache (D3),
+     * pilihan tema gelap/terang/ikuti sistem (D6). */
+    const val SETTINGS = "settings"
 
     // BUG-SWEEP-B1 butir 16: id di-encode seperti coverUrl/artis/judul —
     // id yang mengandung '/' atau karakter rute lain akan memecah rute
@@ -189,6 +202,8 @@ fun MusicTodayNavGraph(
     nowPlaying: NowPlayingState,
     /** Fix Pass 3 item 3: sinyal STATE_ENDED dari MainActivity untuk PlayerViewModel. */
     playbackEnded: Flow<String>? = null,
+    /** D6: preferensi tema (dipakai layar Pengaturan); dibuat sekali di MainActivity. */
+    themePreferences: ThemePreferences,
     modifier: Modifier = Modifier,
 ) {
     // popBackStack() mengembalikan Boolean; onBack disimpan sebagai
@@ -260,9 +275,21 @@ fun MusicTodayNavGraph(
                     initializer { SearchViewModel(repository) }
                 },
             )
+            // D1: dialog "Tambah ke playlist" di baris lagu hasil cari.
+            // Nama lengkap: `val viewModel` di atas membayangi fungsi
+            // viewModel() yang diimpor.
+            val context = LocalContext.current
+            val libraryRepository = remember(context) {
+                LibraryRepository(MusicDatabase.getInstance(context))
+            }
+            val addToPlaylistViewModel: AddToPlaylistViewModel =
+                androidx.lifecycle.viewmodel.compose.viewModel(
+                    factory = AddToPlaylistViewModelFactory(libraryRepository),
+                )
             SearchScreen(
                 viewModel = viewModel,
                 onItemClick = onSongFromList,
+                addToPlaylistViewModel = addToPlaylistViewModel,
             )
         }
         composable(Routes.LIBRARY) {
@@ -273,12 +300,20 @@ fun MusicTodayNavGraph(
             val viewModel: LibraryViewModel = viewModel(
                 factory = LibraryViewModelFactory(libraryRepository),
             )
+            // D1: dialog "Tambah ke playlist" / "Buat playlist" di Library.
+            // Nama lengkap: `val viewModel` di atas membayangi fungsi
+            // viewModel() yang diimpor.
+            val addToPlaylistViewModel: AddToPlaylistViewModel =
+                androidx.lifecycle.viewmodel.compose.viewModel(
+                    factory = AddToPlaylistViewModelFactory(libraryRepository),
+                )
             LibraryScreen(
                 viewModel = viewModel,
                 onSongClick = onPlaySong,
                 // C8: sebelumnya tidak diteruskan (default {}) sehingga tap
                 // playlist lokal mati total — kini buka detail lokal.
                 onPlaylistClick = { id -> navController.navigate(Routes.localPlaylist(id)) },
+                addToPlaylistViewModel = addToPlaylistViewModel,
             )
         }
         composable(
@@ -286,6 +321,8 @@ fun MusicTodayNavGraph(
             // BUG-SWEEP-B1 butir 16: navArgument eksplisit seperti
             // PLAYER/LYRICS (sebelumnya hanya dua rute itu yang punya).
             arguments = listOf(navArgument("id") { type = NavType.StringType }),
+            // D5: deep link musictoday://artist/<id> -> layar ini.
+            deepLinks = listOf(navDeepLink { uriPattern = "musictoday://artist/{id}" }),
         ) { backStackEntry ->
             val id = backStackEntry.arguments?.getString("id").orEmpty()
             val viewModel: ArtistViewModel = viewModel(
@@ -302,6 +339,8 @@ fun MusicTodayNavGraph(
         composable(
             route = Routes.ALBUM,
             arguments = listOf(navArgument("id") { type = NavType.StringType }),
+            // D5: deep link musictoday://album/<id> -> layar ini.
+            deepLinks = listOf(navDeepLink { uriPattern = "musictoday://album/{id}" }),
         ) { backStackEntry ->
             val id = backStackEntry.arguments?.getString("id").orEmpty()
             val viewModel: AlbumViewModel = viewModel(
@@ -318,6 +357,8 @@ fun MusicTodayNavGraph(
         composable(
             route = Routes.PLAYLIST,
             arguments = listOf(navArgument("id") { type = NavType.StringType }),
+            // D5: deep link musictoday://playlist/<id> -> layar ini.
+            deepLinks = listOf(navDeepLink { uriPattern = "musictoday://playlist/{id}" }),
         ) { backStackEntry ->
             val id = backStackEntry.arguments?.getString("id").orEmpty()
             val viewModel: PlaylistViewModel = viewModel(
@@ -379,6 +420,30 @@ fun MusicTodayNavGraph(
                 onBack = onBack,
             )
         }
+        composable(Routes.SETTINGS) {
+            // D3 + D6: layar Pengaturan — info aplikasi (nama, versi) +
+            // hapus cache (Coil + cache file Rust) + pilihan tema
+            // (gelap/terang/ikuti sistem). RealCacheCleaner memakai
+            // applicationContext supaya tidak menahan Activity. Info
+            // aplikasi dibaca dari PackageManager saat destinasi dibuat;
+            // themePreferences dibuat sekali di MainActivity.
+            val context = LocalContext.current
+            val viewModel: SettingsViewModel = viewModel(
+                factory = viewModelFactory {
+                    initializer {
+                        SettingsViewModel(
+                            cacheCleaner = RealCacheCleaner(context.applicationContext),
+                            appInfo = readAppInfo(context),
+                            themePreferences = themePreferences,
+                        )
+                    }
+                },
+            )
+            SettingsScreen(
+                viewModel = viewModel,
+                onBack = onBack,
+            )
+        }
         composable(
             route = Routes.PLAYER,
             arguments = listOf(
@@ -389,6 +454,9 @@ fun MusicTodayNavGraph(
                     defaultValue = null
                 },
             ),
+            // D5: deep link musictoday://song/<id> -> layar ini (autoplay,
+            // seperti tap lagu; antrean kosong seperti tap dari Moods).
+            deepLinks = listOf(navDeepLink { uriPattern = "musictoday://song/{songId}" }),
         ) { backStackEntry ->
             val songId = backStackEntry.arguments?.getString("songId").orEmpty()
             val coverUrl = backStackEntry.arguments?.getString("coverUrl")
@@ -419,6 +487,17 @@ fun MusicTodayNavGraph(
             }
             Column(Modifier.fillMaxSize()) {
                 BackButton(onBack = onBack)
+                // D1: dialog "Tambah ke playlist" untuk lagu yang diputar.
+                // Nama lengkap: `val viewModel` di atas membayangi fungsi
+                // viewModel() yang diimpor.
+                val context = LocalContext.current
+                val libraryRepository = remember(context) {
+                    LibraryRepository(MusicDatabase.getInstance(context))
+                }
+                val addToPlaylistViewModel: AddToPlaylistViewModel =
+                    androidx.lifecycle.viewmodel.compose.viewModel(
+                        factory = AddToPlaylistViewModelFactory(libraryRepository),
+                    )
                 PlayerScreen(
                     viewModel = viewModel,
                     // Berikutnya/Sebelumnya memakai antrean repository yang
@@ -432,6 +511,7 @@ fun MusicTodayNavGraph(
                             navController.navigate(Routes.lyrics(s.songId, s.artist, s.title))
                         }
                     },
+                    addToPlaylistViewModel = addToPlaylistViewModel,
                 )
             }
         }

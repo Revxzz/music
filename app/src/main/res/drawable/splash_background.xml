@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Latar splash untuk Android < 12 (worker F3, 2026-12-22).
+<!-- Latar splash untuk Android < 12 (worker F3, 2026-12-22;
+     ikon diganti logo final F2 oleh H2, 2026-12-22).
      Dipakai sebagai `android:windowBackground` tema
      Theme.MusicToday.Splash: sistem menggambar drawable ini sebagai
      starting window sebelum frame pertama, lalu hilang otomatis saat
@@ -9,12 +10,13 @@
      atribut itu tidak berlaku. -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:drawable="@color/splash_background" />
-    <!-- Ikon = foreground adaptive icon (worker F1): vektor play putih
-         di safe zone 66dp, jadi tidak terpotong mask apa pun. Bila
-         worker F2 mengganti ic_launcher_foreground dengan logo final,
-         splash ikut berubah otomatis tanpa sentuh file ini. -->
+    <!-- Ikon = logo final worker F2 (@drawable/logo_musictoday):
+         tile teal 1024px di tengah 108dp; tile-nya teal sama dengan
+         latar (#0D9488) jadi tepinya tak tampak — hanya mark putih +
+         titik amber yang tampil. PNG tinggal di drawable-nodpi supaya
+         tidak di-scale densitas saat didekode. -->
     <item
-        android:drawable="@drawable/ic_launcher_foreground"
+        android:drawable="@drawable/logo_musictoday"
         android:gravity="center"
         android:width="108dp"
         android:height="108dp" />

@@ -84,6 +84,19 @@ impl MusicToday {
         self.client.fallback_active()
     }
 
+    /// M3 (RUST3): reset manual penanda "mode cadangan" — Kotlin
+    /// memanggil ini saat app start, pull-to-refresh, atau ganti
+    /// jaringan. Sebelumnya satu-satunya reset adalah otomatis: sukses
+    /// primer ytapi (F5/B6) atau cache hit atas data ytapi (M1). Bila
+    /// ytapi pulih tetapi pengguna hanya membuka layar ter-cache,
+    /// tanpa reset manual flag tidak pernah padam sampai ada request
+    /// jaringan berikutnya. Idempotent: aman dipanggil saat flag
+    /// sudah false. Exposed as `clearFallback()` in Kotlin (binding
+    /// perlu regen dari `.so` baru — lihat `core/BRIDGE.md`).
+    pub fn clear_fallback(&self) {
+        self.client.clear_fallback();
+    }
+
     /// `GET /api/music/song?id=...` — song detail.
     pub fn song(&self, id: String) -> Result<SongDetail, BridgeError> {
         Ok(self.client.song(&id)?)

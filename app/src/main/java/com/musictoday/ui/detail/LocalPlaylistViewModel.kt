@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import com.musictoday.data.local.LibraryRepository
 import com.musictoday.data.local.Playlist
 import com.musictoday.data.local.PlaylistWithSongs
+import com.musictoday.data.local.Song
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -98,6 +99,32 @@ class LocalPlaylistViewModel(
             } catch (e: Exception) {
                 _uiState.value = LocalPlaylistUiState.Error(
                     "Gagal menghapus lagu: ${e.message ?: "kesalahan tidak diketahui"}",
+                )
+                return@launch
+            }
+            load()
+        }
+    }
+
+    /**
+     * Tambah satu lagu ke playlist, lalu muat ulang (B5).
+     *
+     * Sebelumnya [LibraryRepository.addToPlaylist] tidak punya pembungkus
+     * ViewModel sama sekali — tidak ada jalur yang mengubah kegagalan DB
+     * saat menambah lagu menjadi state Error yang ramah. Pola sama dengan
+     * [removeSong]. Belum dipanggil layar mana pun (belum ada tombol /
+     * pemilih lagu di LocalPlaylistScreen), jadi tidak ada perubahan
+     * perilaku aplikasi; yang ditambah hanya jalur terlindung + tesnya.
+     */
+    fun addSong(song: Song) {
+        scope.launch {
+            try {
+                repository.addToPlaylist(playlistId, song)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.value = LocalPlaylistUiState.Error(
+                    "Gagal menambah lagu: ${e.message ?: "kesalahan tidak diketahui"}",
                 )
                 return@launch
             }

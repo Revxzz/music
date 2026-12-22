@@ -12,9 +12,15 @@
            saat konten tergambar. Tanpa delay buatan, tanpa kode.
          - Android 12+: sistem memakai atribut windowSplashScreen*
            (latar teal + ikon play putih, gema ikon launcher).
-         Ikon splash = foreground adaptive icon worker F1
-         (@drawable/ic_launcher_foreground): bila worker F2 mengganti
-         foreground itu dengan logo final, splash ikut berubah otomatis.
+         Ikon splash = logo final worker F2 (@drawable/logo_musictoday,
+         tile teal + mark putih + titik amber; H2, 2026-12-22): tile-nya
+         teal sama dengan latar splash, jadi menyatu mulus — yang tampak
+         hanya mark + titik amber. Sebelumnya placeholder play vector
+         worker F1 (@drawable/ic_launcher_foreground); logo PNG dipilih
+         atas otorisasi F3 (SPLASH-F3-2026-12-22.md § warna &amp; ikon:
+         "cukup ganti dua referensi"). PNG tinggal di drawable-nodpi
+         supaya tidak di-scale densitas saat didekode (1024px di
+         drawable/ = mdpi, didekode 3x di layar xxhdpi).
          Tema ini HANYA dipakai MainActivity di AndroidManifest.xml;
          MainActivity.onCreate memanggil setTheme(Theme.MusicToday)
          sebelum super.onCreate supaya latar teal tidak menetap sebagai
@@ -26,7 +32,7 @@
         <item name="android:windowBackground">@drawable/splash_background</item>
         <!-- Android 12+ (API 31+): diabaikan di API lebih rendah. -->
         <item name="android:windowSplashScreenBackground">@color/splash_background</item>
-        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/logo_musictoday</item>
         <item name="android:windowSplashScreenIconBackgroundColor">@color/splash_background</item>
         <item name="android:windowSplashScreenAnimationDuration">1000</item>
     </style>

@@ -456,4 +456,67 @@ class ArtistViewModelTest {
         assertTrue(state is ArtistUiState.Success)
         assertEquals("Denny Caknan", (state as ArtistUiState.Success).artist.name)
     }
+
+    // ------------------------------------------------------------------
+    // B6: kegagalan jembatan native (LinkageError) → Error, bukan crash.
+    // repository.artist() memanggil bridge UniFFI; bila .so/simbol
+    // native atau kelas binding hilang, yang dilempar adalah Error
+    // (UnsatisfiedLinkError / NoClassDefFoundError), bukan Exception —
+    // catch (e: Exception) di load() tidak menangkapnya dan aplikasi
+    // crash. Tes ini gagal sebelum perbaikan B6 (Error lolos dari
+    // coroutine load dan runTest gagal).
+    // ------------------------------------------------------------------
+
+    @Test
+    fun load_gagalUnsatisfiedLinkError_mengeksposErrorBukanCrash() = runTest {
+        val vm = ArtistViewModel(
+            FakeMusicRepository(
+                artistError = UnsatisfiedLinkError(
+                    "dlopen failed: library \"libmusictoday_core.so\" not found",
+                ),
+            ),
+            "UCrXRY_7SVVmc6TykwhRGUNQ",
+            StandardTestDispatcher(testScheduler),
+        )
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertTrue(state is ArtistUiState.Error)
+        assertTrue((state as ArtistUiState.Error).message.contains("libmusictoday_core"))
+    }
+
+    @Test
+    fun load_gagalNoClassDefFoundError_mengeksposErrorBukanCrash() = runTest {
+        val vm = ArtistViewModel(
+            FakeMusicRepository(
+                artistError = NoClassDefFoundError("uniffi/musictoday_core/MusicToday"),
+            ),
+            "UCrXRY_7SVVmc6TykwhRGUNQ",
+            StandardTestDispatcher(testScheduler),
+        )
+        advanceUntilIdle()
+
+        assertTrue(vm.uiState.value is ArtistUiState.Error)
+    }
+
+    @Test
+    fun retry_setelahLinkageError_memuatUlangSukses() = runTest {
+        val fake = FakeMusicRepository(artistError = UnsatisfiedLinkError("native hilang"))
+        val vm = ArtistViewModel(
+            fake,
+            "UCrXRY_7SVVmc6TykwhRGUNQ",
+            StandardTestDispatcher(testScheduler),
+        )
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value is ArtistUiState.Error)
+
+        fake.artistError = null
+        vm.retry()
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertTrue(state is ArtistUiState.Success)
+        assertEquals("Denny Caknan", (state as ArtistUiState.Success).artist.name)
+        assertEquals(2, fake.artistCalls.size)
+    }
 }

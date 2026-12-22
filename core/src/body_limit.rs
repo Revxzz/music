@@ -50,6 +50,7 @@ pub fn body_too_large_err(limit_bytes: usize) -> Error {
             "respons server melebihi batas {MAX_RESPONSE_BODY_DISPLAY} ({limit_bytes} byte) — ditolak agar tidak membanjiri memori"
         ),
         status: 0,
+        success_false: false,
     })
 }
 
@@ -67,6 +68,7 @@ pub fn read_body_limited(resp: reqwest::blocking::Response, limit_bytes: usize) 
             Error::Api(ApiError {
                 message: format!("gagal membaca respons server: {e}"),
                 status: 0,
+                success_false: false,
             })
         })?;
         if n == 0 {
@@ -81,6 +83,7 @@ pub fn read_body_limited(resp: reqwest::blocking::Response, limit_bytes: usize) 
         Error::Api(ApiError {
             message: format!("respons server bukan UTF-8 valid: {e}"),
             status: 0,
+            success_false: false,
         })
     })
 }
