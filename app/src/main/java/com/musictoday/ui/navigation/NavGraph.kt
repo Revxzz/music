@@ -62,8 +62,6 @@ import com.musictoday.ui.theme.ThemePreferences
 import com.musictoday.ui.search.SearchScreen
 import com.musictoday.ui.search.SearchViewModel
 import com.musictoday.ui.settings.RealCacheCleaner
-import com.musictoday.ui.settings.SettingsScreen
-import com.musictoday.ui.settings.SettingsViewModel
 import com.musictoday.ui.settings.readAppInfo
 import uniffi.musictoday_core.MusicItem
 

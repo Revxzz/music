@@ -98,10 +98,11 @@ class NowPlayingState {
     }
 }
 
-    override fun play() {}
-    override fun pause() {}
-    override fun stop() {}
-}
+// W1: blok `override fun play()/pause()/stop()` + `}` liar di sini
+// (sisa NoOpPlayer A2 yang header objeknya hilang saat integrasi)
+// DIHAPUS — peran pemain terdegradasi sudah dipegang UnavailablePlayer
+// (A11, di bawah, dipakai degradedPlayerRepository); tidak ada pemakai
+// NoOpPlayer yang tersisa di file ini.
 
 /**
  * Activity utama: tema Material3 + NavGraph + MiniPlayer (Task 5A, wiring agen #9).
@@ -247,6 +248,7 @@ class MainActivity : ComponentActivity() {
                 // = tutup dialog via onDismissRequest.
                 var showCrashDialog by remember {
                     mutableStateOf(CrashLog.hasCrashLog(context))
+                }
                 // D5: deep link — handleDeepLink mencocokkan intent dengan
                 // navDeepLink yang didaftarkan di NavGraph (song/album/
                 // artist/playlist). Link tak dikenal mengembalikan false
@@ -355,6 +357,10 @@ class MainActivity : ComponentActivity() {
                 // semua langkah sukses.
                 LaunchedEffect(Unit) {
                     withFrameNanos { }
+                    // E4: frame pertama sudah diproduksi — selisih
+                    // dengan activity_onCreate_start mencakup langkah
+                    // launch SafeLaunch yang berjalan setelahnya.
+                    ColdStartTrace.mark("first_frame")
                     safeLaunch.runAll()
                     if (safeLaunch.state.value.status(LaunchStep.PLAYER)
                         is LaunchStepStatus.Ready
@@ -514,12 +520,7 @@ class MainActivity : ComponentActivity() {
                                                         // State Compose ditulis dari Main.
                                                         withContext(Dispatchers.Main) {
                                                             nowPlaying.isPlaying = false
-                                        } catch (e: Exception) {
-                                            Log.w(
-                                                "MainActivity",
-                                                "MiniPlayer toggle gagal: ${e.message}",
-                                            )
-                                        }
+                                                        }
                                                     }
                                                 }
                                             }
